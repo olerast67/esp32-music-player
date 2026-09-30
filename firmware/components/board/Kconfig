@@ -5,7 +5,8 @@ menu "Music player"
         default PLAYER_BOARD_LITE
         help
             Hardware the firmware is built for. Pin maps live in
-            components/platform/src/board_*.c.
+            components/board/src/board_*.c. The board also sets the
+            build tag of the firmware version ("0.1.0+lite", firmware/CMakeLists.txt).
 
         config PLAYER_BOARD_LITE
             bool "Lite: ESP32-DevKitC-VE + modules (PCM5102A, ST7789, EC11, PCF8574)"
@@ -48,5 +49,32 @@ menu "Music player"
         bool "Pro: offer to burn the flash-voltage eFuse on first boot (SDMMC 4-bit)"
         default y
         depends on PLAYER_BOARD_PRO
+        help
+            GPIO12 is SD D2 in 4-bit mode and also the MTDI strapping pin that selects the flash
+            voltage. The card's pull-up on D2 can select 1.8 V at reset, and the 3.3 V flash of
+            the WROVER-E then fails to boot. Burning XPD_SDIO_FORCE/XPD_SDIO_REG/XPD_SDIO_TIEH
+            fixes VDD_SDIO at 3.3 V and makes the strap irrelevant. It is permanent, and wrong on
+            a module with 1.8 V flash. Until it is burned the card runs in 1-bit mode. With this
+            option off the firmware never burns anything and uses 4-bit mode (the board must keep
+            GPIO12 low at reset by other means).
+
+    config PLAYER_USB_CARD_READER
+        bool "Pro: hand the card to the USB card reader when USB power appears"
+        default y
+        depends on PLAYER_BOARD_PRO
+        help
+            When a USB cable is plugged in after boot and nothing plays (or as soon as the
+            playback pauses), the player saves its state, unmounts the card and the mux connects
+            it to the USB card reader chip; unplugging the cable remounts it. A player switched
+            on while it charges keeps its card. A wall charger plugged in later also switches
+            the card away: the player cannot tell a charger from a PC by VBUS alone.
+
+    config PLAYER_AUDIO_STACK_KB
+        int "Audio task stack (KiB)"
+        default 24
+        range 16 48
+        help
+            minimp3 alone keeps about 16 KiB of scratch on the stack. The stack is taken from
+            internal RAM and falls back to PSRAM when internal RAM is short.
 
 endmenu

@@ -93,15 +93,21 @@ static void input_pin_init(int gpio, bool pull_up) {
     if (err != ESP_OK) ESP_LOGW(TAG, "GPIO%d: %s", gpio, esp_err_to_name(err));
 }
 
-// Charger STAT outputs (BQ25188, TP4056 CHRG, ...) are open-drain, low while charging.
+// Charger STAT outputs (BQ25188, TP4056 CHRG, ...) are usually open-drain, low while charging;
+// the board table says which level means "charging" (battery.charge_status_active_low).
 static bool charge_pin_active(void) {
     int g = s_bat.board->battery.charge_status_gpio;
-    return g >= 0 && gpio_get_level((gpio_num_t)g) == 0;
+    if (g < 0) return false;
+    int active = s_bat.board->battery.charge_status_active_low ? 0 : 1;
+    return gpio_get_level((gpio_num_t)g) == active;
 }
 
+// VBUS sense level while USB power is present: board usb_detect_active_high.
 static bool usb_pin_present(void) {
     int g = s_bat.board->usb_detect;
-    return g >= 0 && gpio_get_level((gpio_num_t)g) == 1;
+    if (g < 0) return false;
+    int active = s_bat.board->usb_detect_active_high ? 1 : 0;
+    return gpio_get_level((gpio_num_t)g) == active;
 }
 
 // ---------------------------------------------------------------------------
@@ -353,8 +359,9 @@ void battery_init(const board_config_t *board) {
     s_bat.board = board;
     s_bat.gauge_addr = board->battery.addr ? board->battery.addr : 0x36;
     pct_rate_reset(&s_bat.adc_rate);
-    input_pin_init(board->battery.charge_status_gpio, true);
-    input_pin_init(board->usb_detect, false);  // VBUS divider drives it
+    // Pull-up only for an active-low open-drain STAT output; VBUS dividers drive their pin.
+    input_pin_init(board->battery.charge_status_gpio, board->battery.charge_status_active_low);
+    input_pin_init(board->usb_detect, false);
 
     switch (board->battery.type) {
     case BOARD_FUEL_MAX17048:

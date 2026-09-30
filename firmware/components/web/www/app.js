@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // esp32-music-player web UI, the client of docs/WEB_API.md. Vanilla ES2019 without dependencies or a build step:
-// the phone may be on the player's own access point. The www files are embedded in the firmware, keep them < 70 KB.
+// the phone may be on the player's own access point. The www files are embedded in the firmware gzip-compressed;
+// keep them under 80 KB raw (tools/mock_web_api.py --selftest checks it).
 'use strict';
 
 // ---- strings: "key|ru|en", {0} {1} are arguments
@@ -48,6 +49,10 @@ next|Следующий трек|Next track
 play|Играть|Play
 pause|Пауза|Pause
 volume|Громкость|Volume
+shuffle|Перемешивание|Shuffle
+rep_off|Повтор выключен|Repeat off
+rep_all|Повтор всех треков|Repeat all
+rep_one|Повтор одного трека|Repeat one
 dsp|Через DSP|Via DSP
 paused|На паузе|Paused
 track_of|Трек {0} из {1}|Track {0} of {1}
@@ -83,15 +88,20 @@ st_fin|Записывается на карту…|Writing to the card…
 lib_idle|Медиатека готова|The library is ready
 lib_scan|Идёт сканирование|Scanning
 lib_seen|Просмотрено файлов: {0}|Files checked: {0}
+lib_prog|Просмотрено файлов: {0} из {1}|Files checked: {0} of {1}
+lib_tracks|Треков в медиатеке: {0}|Tracks in the library: {0}
 lib_quick|Быстрое обновление|Quick rescan
 lib_full|Полное пересканирование|Full rescan
 lib_note|Быстрое находит новые и изменённые файлы, полное перечитывает все теги.|Quick finds new and changed files, full re-reads all tags.
 lib_done|Сканирование завершено|Scan finished
 eq_on|Эквалайзер включён: {0}|Equalizer on: {0}
 eq_offs|Эквалайзер выключен|Equalizer off
-eq_none|Пресетов нет, добавьте профиль ниже|No presets yet, add one below
+eq_offn|Эквалайзер выключен, выбран {0}|Equalizer off, {0} selected
+eq_none|Своих пресетов пока нет, добавьте профиль AutoEQ ниже|No presets of your own yet, add an AutoEQ profile below
 eq_off|Выключить|Turn off
+eq_onb|Включить|Turn on
 eq_use|Включить|Use
+eq_bi|встроенный|built-in
 eq_ed|Добавить или изменить пресет|Add or edit a preset
 eq_name|Название|Name
 eq_openf|Открыть файл|Open file
@@ -117,7 +127,7 @@ g_wifi|Wi-Fi|Wi-Fi
 g_disp|Экран|Display
 g_ctl|Управление|Controls
 g_sys|Система|System
-g_other|Другие ключи|Other keys
+g_adv|Для опытных: все ключи settings.ini|Advanced: every key of settings.ini
 scr_n|Записей в журнале: {0}|Entries in the log: {0}
 scr_empty|Журнал пуст|The log is empty
 scr_clr|Очистить журнал|Clear the log
@@ -130,6 +140,10 @@ sys_idf|ESP-IDF|ESP-IDF
 sys_ram|Свободно RAM|Free RAM
 sys_psram|Свободно PSRAM|Free PSRAM
 sys_up|Работает|Uptime
+sys_wifi|Wi-Fi|Wi-Fi
+sys_addr|Адрес|Address
+wifi_ap|своя точка доступа «{0}», клиентов: {1}|own access point "{0}", clients: {1}
+wifi_sta|сеть «{0}»|network "{0}"
 ota_t|Обновление прошивки|Firmware update
 ota_pick|Выбрать firmware.bin|Choose firmware.bin
 ota_go|Установить|Install
@@ -157,24 +171,25 @@ ru|Русский|Русский
 en|English|English
 seek|Перемотка|Seek`.split('\n').forEach(l => { const p = l.split('|'); S[p[0]] = p.slice(1); });
 
-// Settings "key|group|type|ru|en|extra". Types: b switch, n number (extra "min:max:step:unit"), e choice (extra:
-// S keys), s text, p write-only secret. "dsp.eq_enabled" also matches "eq_enabled". Unknown keys get a text field.
+// Settings "key|group|type|ru|en|extra", keys and ranges as in docs/WEB_API.md. Types: b switch, n number (extra
+// "min:max:step:unit"), e choice (extra: S keys), s text, p write-only secret. Keys not listed here (EQ bands, values
+// the firmware manages, keys of a newer firmware) go to the collapsed advanced group as text fields.
 const META = `mode|out|e|Режим выхода|Output mode|wired,bluetooth,wifi
-volume_max_db|out|n|Предел громкости (защита слуха)|Volume limit (hearing protection)|-40:0:1:u_db
-volume_start_max_db|out|n|Громкость при включении не выше|Start volume at most|-60:0:1:u_db
+volume_max_db|out|n|Предел громкости (защита слуха)|Volume limit (hearing protection)|-60:0:1:u_db
+volume_start_max_db|out|n|Громкость при включении не выше|Start volume at most|-96:0:1:u_db
 gapless|out|b|Без пауз между треками|Gapless playback
 resume_on_start|out|b|Продолжать с того же места|Resume where you left off
 shuffle|out|b|Перемешивание|Shuffle
 repeat|out|e|Повтор|Repeat|off,all,one
-eq_enabled|sound|b|Эквалайзер|Equalizer
-rg_mode|sound|e|ReplayGain|ReplayGain|off,track,album,auto
-rg_preamp_db|sound|n|Предусиление ReplayGain|ReplayGain preamp|-15:15:0.5:u_db
-rg_fallback_db|sound|n|Усиление файлов без ReplayGain|Gain without ReplayGain tags|-15:15:0.5:u_db
-rg_prevent_clip|sound|b|Без клиппинга по пику|Prevent clipping by peak
-crossfeed_enabled|sound|b|Кроссфид|Crossfeed
-crossfeed_fcut_hz|sound|n|Частота кроссфида|Crossfeed cutoff|300:2000:10:u_hz
-crossfeed_level_db|sound|n|Уровень кроссфида|Crossfeed level|1:15:0.5:u_db
-limiter_enabled|sound|b|Лимитер|Limiter
+dsp.eq_enabled|sound|b|Эквалайзер|Equalizer
+dsp.rg_mode|sound|e|ReplayGain|ReplayGain|off,track,album,auto
+dsp.rg_preamp_db|sound|n|Предусиление ReplayGain|ReplayGain preamp|-30:30:0.5:u_db
+dsp.rg_fallback_db|sound|n|Усиление файлов без ReplayGain|Gain without ReplayGain tags|-30:30:0.5:u_db
+dsp.rg_prevent_clip|sound|b|Без клиппинга по пику|Prevent clipping by peak
+dsp.crossfeed_enabled|sound|b|Кроссфид|Crossfeed
+dsp.crossfeed_fcut_hz|sound|n|Частота кроссфида|Crossfeed cutoff|300:2000:10:u_hz
+dsp.crossfeed_level_db|sound|n|Уровень кроссфида|Crossfeed level|1:15:0.5:u_db
+dsp.limiter_enabled|sound|b|Лимитер|Limiter
 bt_sbc_xq|bt|b|SBC-XQ, 452 кбит/с|SBC-XQ, 452 kbps
 bt_auto_reconnect|bt|b|Подключаться к последним наушникам|Reconnect to the last headphones
 wifi_ap_mode|wifi|b|Своя точка доступа (иначе сеть ниже)|Own access point (else the network below)
@@ -190,13 +205,15 @@ wheel_reverse|ctl|b|Колесо в обратную сторону|Reverse whee
 wheel_role|ctl|e|Колесо на экране «Сейчас играет»|Wheel on Now playing|volume,seek
 hold_allows_volume|ctl|b|Громкость при блокировке|Volume while on hold
 headset_buttons|ctl|b|Кнопки гарнитуры|Headset buttons
-sleep_timer_default_min|ctl|n|Таймер сна по умолчанию (0 = нет)|Default sleep timer (0 = off)|0:240:5:u_min
-auto_off_min|sys|n|Выключение после паузы через (0 = никогда)|Power off after a pause of (0 = never)|0:240:1:u_min
+sleep_timer_default_min|ctl|n|Таймер сна по умолчанию (0 = нет)|Default sleep timer (0 = off)|0:600:5:u_min
+auto_off_min|sys|n|Выключение после паузы через (0 = никогда)|Power off after a pause of (0 = never)|0:600:1:u_min
 scrobble_log|sys|b|Вести .scrobbler.log|Keep .scrobbler.log
 library_ignore_articles|sys|b|Сортировать без артиклей (The, A)|Ignore articles in sorting (The, A)`.split('\n').map(l => l.split('|'));
-const GROUPS = ['out', 'sound', 'bt', 'wifi', 'disp', 'ctl', 'sys', 'other'];
-const CODECS = ['', 'WAV', 'AIFF', 'FLAC', 'MP3', 'Vorbis', 'Opus', 'AAC', 'ALAC', 'WavPack', 'APE', 'DSF', 'DFF'];
-const EQ_DIR = '/.player/eq/';   // PUT /api/eq/preset saves here; the settings key points at the file
+const GROUPS = ['out', 'sound', 'bt', 'wifi', 'disp', 'ctl', 'sys'];
+const HIDE = ['version', 'volume_db'];   // read-only; the live volume is on Now playing
+const CODECS = { wav: 'WAV', aiff: 'AIFF', flac: 'FLAC', mp3: 'MP3', vorbis: 'Vorbis', opus: 'Opus', aac: 'AAC',
+  alac: 'ALAC', wavpack: 'WavPack', ape: 'APE', dsf: 'DSF', dff: 'DFF' };
+const REP = { off: 0, all: 1, one: 2 };   // POST /api/player "repeat" values
 const FS = 48000, EQ_MAX = 10;   // preview sample rate; DSP_MAX_BANDS
 const AUDIO = /\.(flac|mp3|wav|aiff?|og[ga]|opus|m4[ab]|aac|alac|dsf|dff|wv|ape)$/i;
 const JUNK = /^(\.ds_store|thumbs\.db|desktop\.ini|\._.*)$/i, BADCH = '/ \\ : * ? " < > |', NB = ' ';
@@ -343,7 +360,16 @@ function setOnline(on) {
   tx('off-t', t(rebooting ? 'rebooting' : 'offline'));
   if (!on && was !== false) tx('live', t(rebooting ? 'rebooting' : 'offline'));
   if (on && was === false && !rebooting) ok('back');
+  if (on && was !== true) sendTime();   // first contact and every return: the player's clock resets on reboot
   if (was !== on) { renderNow(); renderLib(); }
+}
+// The ESP32 has no battery-backed clock: give it ours so scrobble timestamps are real (POST /api/time).
+let timeAt = 0;
+function sendTime() {
+  if (Date.now() - timeAt < 3000) return;   // setOnline and waitBack may both ask for it
+  timeAt = Date.now();
+  api('POST', '/api/time', { json: { unix: Math.floor(timeAt / 1000) }, timeout: 4000 })
+    .catch(() => { /* an older firmware or a busy player: the next reconnect tries again */ });
 }
 function onStatus(s) {
   const scan = x => !!(x.library && x.library.scanning), was = scan(st);
@@ -351,6 +377,7 @@ function onStatus(s) {
   if (was && !scan(st)) ok('lib_done');
   if (view === 'now') renderNow();
   if (view === 'lib') renderLib();
+  if (view === 'sys') sysRender();
 }
 $('retry').onclick = () => { fails = 0; poll(); };
 document.addEventListener('visibilitychange', poll);
@@ -360,11 +387,11 @@ const hasBat = b => !!b && b.present !== false && b.percent != null;
 const batLine = b => [b.charging && t('charging'), b.volts && num(b.volts, 2) + un('u_v'),
   !b.charging && b.hours_left_estimate && t('hours', b.hours_left_estimate)].filter(Boolean).join(' · ');
 function fmtLine(p) {
-  const sr = +p.sample_rate || 0;
-  return [typeof p.codec === 'number' ? CODECS[p.codec] : String(p.codec || '').toUpperCase(),
-    sr && num(sr / 1000, 1) + un('u_khz'), p.bits && p.bits + un('u_bit')].filter(Boolean).join(' · ');
+  const sr = +p.sample_rate || 0, c = CODECS[p.codec] || String(p.codec || '').toUpperCase();
+  if (p.bits === 1 && sr) return [c, 'DSD' + Math.round(sr / 44100)].join(' · ');   // DoP: 2822400 Hz is DSD64
+  return [c, sr && num(sr / 1000, 1) + un('u_khz'), p.bits && p.bits + un('u_bit')].filter(Boolean).join(' · ');
 }
-const sk = $('np-seek'), vo = $('np-vol');
+const sk = $('np-seek'), vo = $('np-vol'), shb = $('np-shuf'), rpb = $('np-rep');
 let seekDrag = false, volHold = 0, volT = 0;
 function renderNow() {
   const p = st.player || {}, on = online === true, play = p.state === 'playing';
@@ -388,7 +415,13 @@ function renderNow() {
   pb.querySelector('use').setAttribute('href', play ? '#i-pause' : '#i-play');
   pb.title = t(play ? 'pause' : 'play');
   pb.setAttribute('aria-label', pb.title);
-  pb.disabled = $('np-prev').disabled = $('np-next').disabled = vo.disabled = !on;
+  pb.disabled = $('np-prev').disabled = $('np-next').disabled = vo.disabled = shb.disabled = rpb.disabled = !on;
+  const rp = REP[p.repeat] != null ? p.repeat : 'off';
+  shb.setAttribute('aria-pressed', !!p.shuffle);
+  rpb.querySelector('use').setAttribute('href', rp === 'one' ? '#i-rep1' : '#i-rep');
+  rpb.classList.toggle('on', rp !== 'off');
+  rpb.title = t('rep_' + rp);
+  rpb.setAttribute('aria-label', rpb.title);
   if (p.volume_max_db != null && +p.volume_max_db <= 0) vo.max = String(p.volume_max_db);
   if (Date.now() > volHold && p.volume_db != null) vo.value = String(p.volume_db);
   tx('np-vol-v', dB(vo.value));
@@ -416,6 +449,14 @@ vo.onchange = () => { volHold = Date.now() + 1500; clearTimeout(volT); volT = 0;
 $('np-play').onclick = () => cmd((st.player || {}).state === 'playing' ? 'pause' : 'play');
 $('np-prev').onclick = () => cmd('prev');
 $('np-next').onclick = () => cmd('next');
+// shuffle 0/1, repeat 0 off / 1 all / 2 one; shown at once, the next status confirms it
+shb.onclick = () => { const p = st.player || {}; p.shuffle = !p.shuffle; renderNow(); cmd('shuffle', p.shuffle ? 1 : 0); };
+rpb.onclick = () => {
+  const p = st.player || {}, n = ((REP[p.repeat] || 0) + 1) % 3;
+  p.repeat = Object.keys(REP)[n];
+  renderNow();
+  cmd('repeat', n);
+};
 
 // ---- files
 let fPath = '/', fEnt = [], fSeq = 0;
@@ -629,16 +670,19 @@ window.onbeforeunload = e => { if (busy) { e.preventDefault(); e.returnValue = '
 
 // ---- library
 function renderLib() {
-  const l = st.library || {}, sc = !!l.scanning, seen = +l.files_seen || 0;
+  const l = st.library || {}, sc = !!l.scanning, seen = +l.files_seen || 0, tot = +l.files_total || 0, lb = $('lib-bar');
   tx('lib-state', t(sc ? 'lib_scan' : 'lib_idle'));
-  tx('lib-info', sc || seen ? t('lib_seen', num(seen)) : '');
-  $('lib-bar').hidden = !sc;
+  tx('lib-info', sc ? (tot ? t('lib_prog', num(seen), num(tot)) : t('lib_seen', num(seen)))
+    : l.tracks != null ? t('lib_tracks', num(l.tracks)) : '');
+  lb.hidden = !sc;
+  lb.classList.toggle('ind', !tot);   // the total is unknown at the start of a scan
+  lb.firstChild.style.width = tot ? Math.min(100, seen * 100 / tot) + '%' : '';
   $('lib-quick').disabled = $('lib-full').disabled = sc || online !== true;
 }
 async function rescan(full) {
   try {
     await api('POST', '/api/library/rescan', { json: { full } });
-    st.library = { scanning: true, files_seen: 0 };
+    st.library = { scanning: true, files_seen: 0, files_total: 0 };
     renderLib();
     setTimeout(poll, 300);
   } catch (e) { fail(e); }
@@ -647,7 +691,7 @@ $('lib-quick').onclick = () => rescan(false);
 $('lib-full').onclick = () => rescan(true);
 
 // ---- equalizer
-let eqInfo = {}, eqSet = {}, eqList = [], eqParsed = null, eqT = 0, eqSeq = 0;
+let eqInfo = {}, eqList = [], eqParsed = null, eqT = 0, eqSeq = 0;
 /* eq-math: AutoEQ parser and RBJ cookbook biquads (tests extract the code between the markers) */
 const EQT = { PK: 'PK', PEQ: 'PK', LSC: 'LS', LS: 'LS', HSC: 'HS', HS: 'HS', LP: 'LP', LPQ: 'LP', HP: 'HP', HPQ: 'HP' };
 function parseEq(text) {
@@ -690,18 +734,14 @@ function magDb(k, f, fs) {
   return 10 * Math.log10(Math.max(nu, 1e-30) / Math.max(de, 1e-30));
 }
 /* eq-math end */
-const eqKeys = () => {
-  const ks = Object.keys(eqSet), find = re => ks.find(k => re.test(k));
-  return { en: find(/eq_enabled$/), file: find(/eq_preset(_file)?$/) || 'eq_preset_file' };
-};
 async function eqLoad() {
   const seq = ++eqSeq;
   try {
-    const r = await Promise.all([api('GET', '/api/eq'), api('GET', '/api/settings')]);
+    const r = await api('GET', '/api/eq');
     if (seq !== eqSeq) return;
-    [eqInfo, eqSet] = r;
+    eqInfo = r;
     eqRender();
-    if (!$('eq-text').value && eqInfo.active) await eqShow(eqInfo.active);   // show its curve at once
+    if (!$('eq-text').value && r.source === 'file' && r.active) await eqShow(r.active);   // show its curve at once
   } catch (e) { fail(e); }
 }
 async function eqShow(n) {
@@ -709,50 +749,49 @@ async function eqShow(n) {
   $('eq-name').value = n;
   eqPreview();
 }
+// The selection stays when the EQ is off (GET /api/eq "active" + "enabled"); files first, then the built-in presets.
 function eqRender() {
-  const en = eqSet[eqKeys().en], off = !!boolPair(en) && boolRepr(false, en) === String(en).toLowerCase();
-  const act = !off && eqInfo.active;
-  tx('eq-state', act ? t('eq_on', act) : t('eq_offs'));
-  $('eq-off').hidden = !act;
-  eqList = (eqInfo.presets || []).slice().sort(coll.compare);
-  $('eq-none').hidden = eqList.length > 0;
-  $('eq-list').innerHTML = eqList.map((n, i) => {
-    const on = n === act, e = esc(n);
-    return `<li><button class="li-main" data-act="show" data-i="${i}">${ico(on ? 'check' : 'eq', on && 'good')}` +
-      `<span class="nm" title="${e}">${e}</span></button><span class="act">` +
-      (on ? '' : `<button class="btn sm" data-act="use" data-i="${i}">${et('eq_use')}</button>`) +
-      ibtn('del', i, 'trash', et('delete'), e, 'bad') + '</span></li>';
+  const q = eqInfo, act = q.active || '', on = !!q.enabled;
+  tx('eq-state', on && act ? t('eq_on', act) : act ? t('eq_offn', act) : t('eq_offs'));
+  $('eq-off').hidden = !on;
+  $('eq-onb').hidden = on || !act;
+  const files = (q.presets || []).slice().sort(coll.compare).map(n => ({ n, src: 'file' }));
+  eqList = files.concat((q.builtin || []).map(n => ({ n, src: 'builtin' })));
+  $('eq-none').hidden = files.length > 0;
+  $('eq-list').innerHTML = eqList.map((p, i) => {
+    const cur = p.n === act && p.src === q.source, e = esc(p.n), f = p.src === 'file';
+    return `<li><${f ? `button class="li-main" data-act="show" data-i="${i}"` : 'div class="li-main"'}>` +
+      `${ico(cur ? 'check' : 'eq', cur && 'good')}<span class="nm" title="${e}">${e}</span>` +
+      `${f ? '</button>' : `<span class="meta">${et('eq_bi')}</span></div>`}<span class="act">` +
+      (cur && on ? '' : `<button class="btn sm" data-act="use" data-i="${i}">${et('eq_use')}</button>`) +
+      (f ? ibtn('del', i, 'trash', et('delete'), e, 'bad') : '') + '</span></li>';
   }).join('');
 }
+// PUT /api/eq: {active: name, source} selects and turns on, {active: ''} turns off, {enabled: true} turns back on.
 async function eqPut(body) {
-  const r = await api('PUT', '/api/settings', { json: body });
-  if (r.rejected && r.rejected.length) throw E(t('rejected', r.rejected.join(', ')), 400);
-  eqLoad();
+  const r = await api('PUT', '/api/eq', { json: body });
+  Object.assign(eqInfo, { active: r.active, source: r.source, enabled: r.enabled });
+  eqRender();
 }
 $('eq-list').onclick = async ev => {
-  const b = ev.target.closest('[data-act]'), n = b && eqList[+b.dataset.i], k = eqKeys(), body = {};
-  if (n == null) return;
+  const b = ev.target.closest('[data-act]'), p = b && eqList[+b.dataset.i];
+  if (!p) return;
   try {
     if (b.dataset.act === 'use') {
-      body[k.file] = EQ_DIR + n + '.txt';
-      if (k.en) body[k.en] = boolRepr(true, eqSet[k.en]);
-      await eqPut(body);
+      await eqPut({ active: p.n, source: p.src });
     } else if (b.dataset.act === 'del') {
-      if (!(await ask(t('del_q', n), { ok: t('delete'), danger: true }))) return;
-      await api('DELETE', '/api/eq/preset', { q: { name: n } });
+      if (!(await ask(t('del_q', p.n), { ok: t('delete'), danger: true }))) return;
+      await api('DELETE', '/api/eq/preset', { q: { name: p.n } });
       eqLoad();
     } else {
-      await eqShow(n);
+      await eqShow(p.n);
       return $('eq-ed').scrollIntoView({ behavior: 'smooth' });
     }
     ok('done');
   } catch (e) { fail(e); }
 };
-$('eq-off').onclick = () => {
-  const k = eqKeys(), body = {};
-  if (k.en) body[k.en] = boolRepr(false, eqSet[k.en]); else body[k.file] = '';
-  eqPut(body).catch(fail);
-};
+$('eq-off').onclick = () => eqPut({ active: '' }).catch(fail);
+$('eq-onb').onclick = () => eqPut({ enabled: true }).catch(fail);
 function eqPreview() {
   const raw = $('eq-text').value.trim(), p = eqParsed = parseEq(raw), n = p.bands.length;
   const sum = n ? t('eq_sum', dB(p.pre), n) : raw ? t('eq_nofilt') : '';
@@ -841,11 +880,11 @@ if (mq.addEventListener) mq.addEventListener('change', drawEq); else if (mq.addL
 let setOrig = null;
 const MK = {};
 META.forEach(m => { MK[m[0]] = m; });
-const meta = k => MK[k] || MK[k.replace(/\./g, '_')] || MK[k.slice(k.lastIndexOf('.') + 1)];
+const meta = k => MK[k];
 const label = k => (meta(k) ? L(meta(k).slice(3)) : k);
 const setCtl = () => Array.from($('set-body').querySelectorAll('[data-k]'));
 function setField(k, v, i) {
-  const m = meta(k), id = 'sk' + i, opts = m && m[2] === 'e' && m[5].split(','), g = m ? m[1] : 'other';
+  const m = meta(k), id = 'sk' + i, opts = m && m[2] === 'e' && m[5].split(','), g = m ? m[1] : 'adv';
   const lab = `<label for="${id}" ${m ? `title="${esc(k)}">${esc(label(k))}` : `>${esc(k)}`}</label>`;
   const at = `id="${id}" data-k="${esc(k)}"`;
   let c, ty = m ? m[2] : /^(true|false|on|off|yes|no)$/i.test(v) ? 'b' : 's';
@@ -871,14 +910,15 @@ function setField(k, v, i) {
   return [g, `<div class="field">${lab}${c}</div>`];
 }
 function setRender() {
-  const gr = {};
+  const gr = {}, d = $('set-body').querySelector('details'), open = d && d.open ? ' open' : '';
   if (!setOrig) return;
-  Object.keys(setOrig).forEach((k, i) => {
+  Object.keys(setOrig).filter(k => HIDE.indexOf(k) < 0).forEach((k, i) => {
     const f = setField(k, String(setOrig[k] == null ? '' : setOrig[k]), i);
     (gr[f[0]] = gr[f[0]] || []).push(f[1]);
   });
   $('set-body').innerHTML = GROUPS.filter(g => gr[g])
-    .map(g => `<fieldset><legend>${et('g_' + g)}</legend>${gr[g].join('')}</fieldset>`).join('');
+    .map(g => `<fieldset><legend>${et('g_' + g)}</legend>${gr[g].join('')}</fieldset>`).join('') +
+    (gr.adv ? `<details class="card adv"${open}><summary>${et('g_adv')}</summary>${gr.adv.join('')}</details>` : '');
   setDirty();
 }
 function isChg(el) {
@@ -911,10 +951,10 @@ async function setLoad() {
 $('set-form').oninput = $('set-form').onchange = setDirty;
 $('set-reset').onclick = setRender;
 $('set-form').onsubmit = async ev => {
-  const ch = setChanges(), keys = Object.keys(ch), mk = keys.find(k => (meta(k) || [k])[0] === 'mode');
+  const ch = setChanges(), keys = Object.keys(ch);
   ev.preventDefault();
   if (!keys.length) return;
-  if (mk && ch[mk] !== 'wifi' && !(await ask(t('mode_q'), { ok: t('save') }))) return;   // Wi-Fi goes off
+  if (ch.mode && ch.mode !== 'wifi' && !(await ask(t('mode_q'), { ok: t('save') }))) return;   // Wi-Fi goes off
   $('set-save').disabled = true;
   try {
     const rej = (await api('PUT', '/api/settings', { json: ch })).rejected || [];
@@ -951,12 +991,13 @@ async function sysLoad() {
   try { sysInfo = await api('GET', '/api/system'); sysRender(); } catch (e) { fail(e); }
 }
 function sysRender() {
-  const s = sysInfo, b = v => v != null && bytes(v);
+  const s = sysInfo, b = v => v != null && bytes(v), w = st.wifi || {};
   if (!s) return;
   tx('sys-fw', t('sys_fw', s.firmware || '—'));
+  const wf = w.state === 'ap' ? t('wifi_ap', w.ssid, w.clients || 0) : w.state === 'sta' ? t('wifi_sta', w.ssid) : '';
   const rows = [['sys_board', s.board], ['sys_dac', s.dac], ['sys_idf', s.idf], ['sys_ram', b(s.free_internal)],
-    ['sys_psram', b(s.free_psram)],
-    ['sys_up', s.uptime_s != null && dur(s.uptime_s)]];
+    ['sys_psram', b(s.free_psram)], ['sys_up', s.uptime_s != null && dur(s.uptime_s)], ['sys_wifi', wf],
+    ['sys_addr', w.address]];
   $('sys-dl').innerHTML = rows.filter(r => r[1]).map(r => `<dt>${et(r[0])}</dt><dd>${esc(r[1])}</dd>`).join('');
 }
 // Wait for the player after an OTA (prev = old firmware) or a reboot (prev = null).
@@ -968,6 +1009,7 @@ async function waitBack(prev) {
     const same = prev != null && sysInfo.firmware === prev;
     setOnline(true);
     rebooting = false;
+    sendTime();   // the clock starts at 1970 again after the restart
     sysRender();
     toast(prev == null ? t('back') : same ? t('ota_same', prev) : t('ota_ok', sysInfo.firmware), same ? 'err' : 'ok');
     fails = 0;

@@ -82,6 +82,26 @@ foreach(src ${test_srcs})
     add_test(NAME ${tname} COMMAND ${tname} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endforeach()
 
+# ------------------------------------------------------- component tests ----
+# The portable parts of the platform components (clock planning and SBC math of audio_out,
+# input and battery logic of hmi, JSON, paths, files and settings of the web API in net,
+# policies, readahead ring and cover scaler of app)
+# are tested by standalone projects in firmware/components/<name>/test_host. They are
+# added here too, so one ctest run covers everything; each still builds on its own.
+# They compile their sources directly (no ESP-IDF), with zig on Windows and gcc/clang on
+# Linux and macOS alike.
+option(PLAYER_BUILD_COMPONENT_TESTS "Build the host tests of the platform components" ON)
+if(PLAYER_BUILD_COMPONENT_TESTS)
+    foreach(comp app audio_out hmi net)
+        set(comp_test_dir ${REPO_ROOT}/firmware/components/${comp}/test_host)
+        if(EXISTS ${comp_test_dir}/CMakeLists.txt)
+            add_subdirectory(${comp_test_dir} ${CMAKE_CURRENT_BINARY_DIR}/component_tests/${comp})
+        else()
+            message(STATUS "No host tests for component ${comp}")
+        endif()
+    endforeach()
+endif()
+
 # ------------------------------------------------------------------- cli ----
 # player_cli: decode a file through the full pipeline into a WAV (manual testing).
 file(GLOB cli_srcs CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/cli/*.c)

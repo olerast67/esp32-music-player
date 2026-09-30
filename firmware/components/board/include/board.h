@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Board description: every pin and chip the firmware touches. One instance per board
 // (src/board_lite.c, src/board_pro.c), selected by Kconfig (PLAYER_BOARD_*).
-// Unused signals are -1. The wiring guide in hardware/lite/ is generated from the
-// same table, so keep them in sync.
+// Unused signals are -1 (also the *_exp_bit fields: set them explicitly, 0 is a valid bit).
+// The wiring guide in hardware/lite/ is generated from the same table, so keep them in sync.
 #pragma once
 
 #include <stdbool.h>
@@ -39,6 +39,8 @@ typedef struct {
 
 typedef struct {
     const char *name;           // "lite-devkitc", "pro-rev-a"
+    const char *fw_tag;         // "lite", "pro": build tag in the firmware version ("0.1.0+lite"); OTA and
+                                // card updates refuse images whose tag differs (firmware/CMakeLists.txt)
     const char *description;
 
     struct {
@@ -59,15 +61,20 @@ typedef struct {
         int8_t sclk, mosi, miso, cs;
         int8_t d0, d1, d2, d3, clk, cmd;  // SDMMC mode (fixed pins on ESP32 slot 1)
         uint32_t freq_khz;
-        int8_t power_en;        // card power switch, -1 if none
-        int8_t mux_sel;         // Pro: USB card reader mux, -1 if none
+        int8_t power_en;        // card power switch GPIO, -1 if none (or on the expander, see below)
+        int8_t mux_sel;         // USB card reader mux GPIO, -1 if none (or on the expander)
+        int8_t power_exp_bit;   // card power switch on the I/O expander (Pro: bit 8), -1 if none
+        int8_t mux_exp_bit;     // USB card reader mux on the I/O expander (Pro: bit 9), -1 if none
+        bool power_on_level;    // level of power_en / power_exp_bit that powers the card
+        bool mux_usb_level;     // level of mux_sel / mux_exp_bit that hands the card to the USB reader
     } sd;
 
     struct {
         board_dac_t dac;
         int8_t bck, ws, dout, mclk;  // mclk -1 for PCM5102A (internal PLL)
         int8_t dac_mute;        // PCM5102A XSMT (high = play), -1 if none
-        int8_t dac_reset;       // CS43131 RESET, -1 if none (Pro: on expander)
+        int8_t dac_reset;       // CS43131 RESET GPIO, -1 if none (Pro: on the expander, see below)
+        int8_t dac_reset_exp_bit;  // DAC RESET on the I/O expander (Pro: bit 10, low = reset), -1 if none
         int8_t amp_enable;      // headphone amp enable, -1 if always on
         bool has_hw_volume;     // DAC has its own volume control
         uint32_t max_sample_rate;
@@ -98,11 +105,13 @@ typedef struct {
         int8_t adc_gpio;        // BOARD_FUEL_ADC: battery voltage divider input
         float adc_divider;      // Vbat = Vadc * divider
         int8_t charge_status_gpio;  // charger STAT pin, -1 if unknown
+        bool charge_status_active_low;  // STAT level while charging (open-drain BQ25188/TP4056: low)
     } battery;
 
     int8_t headphone_detect;    // -1 if none
     bool headphone_detect_active_low;
     int8_t usb_detect;          // VBUS sense, -1 if none
+    bool usb_detect_active_high;  // level of usb_detect while USB power is present (VBUS divider: high)
     int8_t light_sensor_adc;    // -1 if none (Pro uses I2C LTR-303)
     int8_t wake_gpio;           // RTC GPIO used to wake from deep sleep (usually BTN_PLAY or BTN_SELECT)
     uint8_t flash_mb;           // 8 or 16

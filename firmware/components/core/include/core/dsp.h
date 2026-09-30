@@ -105,7 +105,7 @@ void pcm_f32_to_q31(const float *in, int32_t *out, size_t samples);  // saturati
 
 // Reduce to 16 bits with TPDF dither (state = LCG seed, keep per stream).
 void pcm_q31_to_s16_dither(const int32_t *in, int16_t *out, size_t samples, uint32_t *state);
-// Upmix mono Q31 to stereo, in place-safe when out != in (out needs 2*frames).
+// Upmix mono Q31 to stereo. in == out is allowed (the buffer must hold 2*frames samples).
 void pcm_mono_to_stereo(const int32_t *in, int32_t *out, size_t frames);
 
 float db_to_lin(float db);

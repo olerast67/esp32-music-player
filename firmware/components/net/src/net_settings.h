@@ -51,6 +51,24 @@ int net_eq_load_file(const char *abs, eq_preset_t *out);
 // preset name when no file is linked. "" when neither.
 void net_eq_active_name(const settings_t *s, char *out, size_t size);
 
+// Where the selected preset comes from (GET /api/eq "source"): "file" (eq_preset_file is
+// linked), "builtin" (the preset name is one of eq_builtin_get()) or "custom" (bands set
+// through the settings keys, or a linked file that was deleted: its bands stay loaded).
+const char *net_eq_source(const settings_t *s);
+
+typedef enum {
+    NET_EQ_FROM_ANY = 0,   // the AutoEQ file <eq_dir>/<name>.txt, else the built-in preset
+    NET_EQ_FROM_FILE,
+    NET_EQ_FROM_BUILTIN,
+} net_eq_from_t;
+
+// Select a preset for PUT /api/eq: load its bands into s->dsp.eq and set eq_preset_file to
+// the file (or "" for a built-in preset). s->dsp.eq_enabled is not touched. eq_dir is the
+// file-system folder of the presets ("/sdcard/.player/eq"). On failure s is unchanged.
+// Returns CORE_OK, CORE_EINVAL (bad name), CORE_ENOTFOUND, CORE_ECORRUPT (the file holds
+// no filter), NET_ETOOLONG (path does not fit eq_preset_file) or CORE_EIO.
+int net_eq_select(settings_t *s, const char *eq_dir, const char *name, net_eq_from_t from);
+
 #ifdef __cplusplus
 }
 #endif

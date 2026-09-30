@@ -13,6 +13,7 @@
 
 static const board_config_t s_board = {
     .name = "pro-rev-a",
+    .fw_tag = "pro",
     .description = "Pro rev A (draft): WROVER-E N16R8 + CS43131 audio board",
     .display =
         {
@@ -41,8 +42,12 @@ static const board_config_t s_board = {
             // ESP32 SDMMC slot 1 uses fixed pins: CLK 14, CMD 15, D0 2, D1 4, D2 12, D3 13.
             .d0 = 2, .d1 = 4, .d2 = 12, .d3 = 13, .clk = 14, .cmd = 15,
             .freq_khz = 40000,
-            .power_en = -1,  // on the expander (bit 8)
-            .mux_sel = -1,   // on the expander (bit 9)
+            .power_en = -1,       // on the expander
+            .mux_sel = -1,        // on the expander
+            .power_exp_bit = 8,   // TCA9535 P10: card power switch, high = on
+            .mux_exp_bit = 9,     // TCA9535 P11: card to the USB reader when high
+            .power_on_level = true,
+            .mux_usb_level = true,
         },
     .audio =
         {
@@ -52,7 +57,8 @@ static const board_config_t s_board = {
             .dout = 22,
             .mclk = 0,  // APLL MCLK out on GPIO0, through a 1.8 V level translator
             .dac_mute = -1,
-            .dac_reset = -1,  // on the expander (bit 10)
+            .dac_reset = -1,          // on the expander
+            .dac_reset_exp_bit = 10,  // TCA9535 P12: CS43131 RESET, low = reset
             .amp_enable = -1,
             .has_hw_volume = true,
             .max_sample_rate = 192000,
@@ -82,10 +88,12 @@ static const board_config_t s_board = {
             .adc_gpio = -1,
             .adc_divider = 0,
             .charge_status_gpio = -1,
+            .charge_status_active_low = true,
         },
     .headphone_detect = -1,  // CS43131 has its own HP detect (interrupt via expander)
     .headphone_detect_active_low = true,
-    .usb_detect = 39,
+    .usb_detect = 39,  // VBUS through a divider: high while USB power is present
+    .usb_detect_active_high = true,
     .light_sensor_adc = -1,
     .wake_gpio = 36,
     .flash_mb = 16,

@@ -87,6 +87,28 @@ void net_ap_ssid(const char *device_name, const uint8_t mac[6], char *out, size_
 // n random decimal digits (uniform, rejection sampling) + terminator; out needs n + 1.
 void net_random_digits(char *out, size_t n, uint32_t (*rng)(void *user), void *user);
 
+// ------------------------------------------------------------------ clock ----
+// POST /api/time: the browser tells the player the time, so scrobble timestamps are real
+// even without internet (the ESP32 has no battery-backed clock and boots at 1970).
+#define NET_TIME_VALID_MIN 1704067200LL  // 2024-01-01T00:00:00Z: an earlier device clock is "not set"
+#define NET_TIME_VALID_MAX 4102444800LL  // 2100-01-01T00:00:00Z: later client values are refused
+#define NET_TIME_TOLERANCE_S 5           // a valid clock is only corrected when it is further off
+
+// Parse the text of a JSON number or numeric string holding Unix time in seconds
+// ("1727712000", "1727712000.25", surrounding blanks allowed): *sec gets the whole
+// seconds, *usec (optional) the fraction in microseconds (extra digits are dropped).
+// Signs, exponents and anything outside [NET_TIME_VALID_MIN, NET_TIME_VALID_MAX) give
+// CORE_EINVAL.
+int net_parse_unix_time(const char *text, int64_t *sec, int32_t *usec);
+// Should the device clock (device_s, Unix seconds) be set to client_s? Yes when the
+// device clock is not set (before NET_TIME_VALID_MIN) or differs by more than
+// NET_TIME_TOLERANCE_S. client_s must already be valid.
+bool net_time_should_set(int64_t device_s, int64_t client_s);
+
+// ------------------------------------------------------------------- text ----
+// ASCII lower-case copy of s (other bytes unchanged), cut to size - 1 bytes.
+void net_lower_ascii(const char *s, char *out, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

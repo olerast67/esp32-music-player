@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Equalizer presets (<state_dir>/eq/<name>.txt, AutoEQ ParametricEQ.txt format) and the
 // scrobble log (<state_dir>/.scrobbler.log, Rockbox format):
-//   GET /api/eq, GET|PUT|DELETE /api/eq/preset?name=, GET|DELETE /api/scrobbles.
+//   GET|PUT /api/eq, GET|PUT|DELETE /api/eq/preset?name=, GET|DELETE /api/scrobbles.
+//
+// The selected preset ("active") and the on/off switch (dsp.eq_enabled) are independent:
+// turning the EQ off keeps the selection, so GET /api/eq reports "active" also when
+// "enabled" is false.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +15,8 @@
 #include "net_settings.h"
 
 #define EQ_LIST_MAX 1000
+#define EQ_BODY_MAX 1024
+#define EQ_NAME_RULES "invalid preset name: up to 47 bytes, no / \\ : * ? \" < > |"
 
 static bool ends_with_txt(const char *s) { return core_str_ends_with_ci(s, ".txt"); }
 
@@ -34,7 +40,7 @@ static bool preset_path(net_req_t *r, esp_err_t *res) {
         return false;
     }
     if (!net_preset_name_valid(r->arg, DSP_PRESET_NAME_MAX - 1)) {
-        *res = net_send_error(r, 400, "invalid preset name: up to 47 bytes, no / \\ : * ? \" < > |");
+        *res = net_send_error(r, 400, EQ_NAME_RULES);
         return false;
     }
     char dir[CORE_PATH_MAX];
@@ -72,6 +78,7 @@ esp_err_t api_eq_get(net_req_t *r) {
     }
     jw_arr_end(w);
     jw_kv_str(w, "active", act);
+    jw_kv_str(w, "source", st ? net_eq_source(st) : "");
     jw_kv_bool(w, "enabled", st && st->dsp.eq_enabled);
     jw_key(w, "builtin");
     jw_arr_begin(w);
@@ -83,6 +90,104 @@ esp_err_t api_eq_get(net_req_t *r) {
     jw_obj_end(w);
     net_dirlist_free(&l);
     return net_json_end(r);
+}
+
+typedef struct {
+    bool has_active, has_enabled, has_source, bad;
+    bool enabled;
+    char active[DSP_PRESET_NAME_MAX + 4];
+    net_eq_from_t from;
+} eq_put_args_t;
+
+static int eq_put_member(const nj_member_t *m, void *user) {
+    eq_put_args_t *a = user;
+    if (strcmp(m->key, "active") == 0) {
+        a->has_active = true;
+        if (m->type != NJ_STRING || m->str_len >= sizeof a->active) a->bad = true;
+        else memcpy(a->active, m->str, m->str_len + 1);
+    } else if (strcmp(m->key, "enabled") == 0) {
+        a->has_enabled = true;
+        if (!nj_get_bool(m, &a->enabled)) a->bad = true;
+    } else if (strcmp(m->key, "source") == 0) {
+        a->has_source = true;
+        if (m->type == NJ_STRING && strcmp(m->str, "file") == 0) a->from = NET_EQ_FROM_FILE;
+        else if (m->type == NJ_STRING && strcmp(m->str, "builtin") == 0) a->from = NET_EQ_FROM_BUILTIN;
+        else a->bad = true;
+    }
+    return 0;
+}
+
+// PUT /api/eq {"active": "<name>" | "", "enabled": bool, "source": "file" | "builtin"}:
+// a name selects that preset (the AutoEQ file, else the built-in one) and turns the EQ on
+// unless "enabled": false is given; "" turns the EQ off and keeps the selection;
+// {"enabled": bool} alone switches the current selection on or off.
+esp_err_t api_eq_put(net_req_t *r) {
+    settings_t *st = r->cfg->settings ? r->cfg->settings() : NULL;
+    if (!st) return net_send_error(r, 503, "settings are not available");
+    esp_err_t res = ESP_OK;
+    size_t len = 0;
+    char *body = net_body_read_all(r, EQ_BODY_MAX, &len, &res);
+    if (!body) return res;
+    eq_put_args_t *a = core_calloc(1, sizeof *a);
+    if (!a) {
+        core_free(body);
+        return net_send_err_code(r, CORE_ENOMEM, "equalizer");
+    }
+    const int pe = nj_parse_flat(body, len, eq_put_member, a);
+    core_free(body);
+    const char *bad = NULL;
+    if (pe != CORE_OK || a->bad || (!a->has_active && !a->has_enabled)) {
+        bad = "expected {\"active\": \"<preset name>\" | \"\", \"enabled\": true | false}";
+    } else if (a->has_active && !a->active[0] && a->has_enabled && a->enabled) {
+        bad = "\"active\": \"\" turns the equalizer off; send {\"enabled\": true} to turn it on";
+    } else if (a->has_source && (!a->has_active || !a->active[0])) {
+        bad = "\"source\" needs a preset name in \"active\"";
+    }
+    if (bad) {
+        core_free(a);
+        return net_send_error(r, 400, bad);
+    }
+    settings_t *copy = core_malloc(sizeof *copy);
+    if (!copy) {
+        core_free(a);
+        return net_send_err_code(r, CORE_ENOMEM, "equalizer");
+    }
+    *copy = *st;
+    bool enabled = a->has_enabled ? a->enabled : st->dsp.eq_enabled;
+    if (a->has_active && a->active[0]) {
+        char dir[CORE_PATH_MAX];
+        eq_dir(r, dir, sizeof dir);
+        const int e = net_eq_select(copy, dir, a->active, a->from);
+        if (e != CORE_OK) {
+            core_free(copy);
+            core_free(a);
+            if (e == CORE_ENOTFOUND) return net_send_error(r, 404, "preset not found");
+            if (e == CORE_EINVAL) return net_send_error(r, 400, EQ_NAME_RULES);
+            if (e == CORE_ECORRUPT) return net_send_error(r, 400, "the preset file holds no filters");
+            return net_send_err_code(r, e, "preset");
+        }
+        if (!a->has_enabled) enabled = true;
+    } else if (a->has_active) {
+        enabled = false;
+    }
+    copy->dsp.eq_enabled = enabled;
+    *st = *copy;  // commit in one step, like PUT /api/settings
+    core_free(copy);
+    core_free(a);
+
+    char act[DSP_PRESET_NAME_MAX + 8];
+    net_eq_active_name(st, act, sizeof act);
+    jw_t *w = net_json_begin(r, 200);
+    jw_obj_begin(w);
+    jw_kv_bool(w, "ok", true);
+    jw_kv_str(w, "active", act);
+    jw_kv_str(w, "source", net_eq_source(st));
+    jw_kv_bool(w, "enabled", st->dsp.eq_enabled);
+    jw_obj_end(w);
+    res = net_json_end(r);
+    ESP_LOGI(NET_TAG, "equalizer: %s \"%s\"", st->dsp.eq_enabled ? "on" : "off", act);
+    if (r->cfg->settings_changed) r->cfg->settings_changed();
+    return res;
 }
 
 esp_err_t api_eq_preset_get(net_req_t *r) {

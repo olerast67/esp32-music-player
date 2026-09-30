@@ -52,6 +52,11 @@ void net_notify_event(const core_event_t *ev);
 //   (about once a second), so they should return cached values.
 // - Changes of wifi_ssid / wifi_pass / wifi_ap_mode / device_name made through the web
 //   API are applied by net itself (radio restart ~1.5 s after the answer).
+// - PUT /api/eq (select an EQ preset, EQ on/off) edits dsp.eq, dsp.eq_enabled and
+//   eq_preset_file the same way and then calls settings_changed.
+// - POST /api/time sets the system clock with settimeofday() when it is not set yet
+//   (before 2024) or more than 5 s off; the web page sends it on load. time() is then
+//   valid for scrobble timestamps; no callback is made.
 // - OTA leaves the new image pending verification: the app must call
 //   esp_ota_mark_app_valid_cancel_rollback() once the new firmware works.
 

@@ -4,8 +4,9 @@
 // The body (raw firmware.bin, Content-Length required) is streamed into the next OTA
 // partition; nothing is buffered as a whole. Before the first flash write the image
 // header is checked (ESP32 image magic, chip id, application descriptor with the same
-// project name), so a wrong file is refused without touching the flash. Playback stops
-// first: flash writes stall PSRAM (see docs/ARCHITECTURE.md). esp_ota_end() verifies the
+// project name and the same board tag "+lite"/"+pro" in the version), so a wrong file is
+// refused without touching the flash. Playback stops first: flash writes stall PSRAM
+// (see docs/ARCHITECTURE.md). esp_ota_end() verifies the
 // whole image, then the boot partition is switched, the answer goes out and the player
 // reboots. With CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE the new image boots "pending
 // verify" and the bootloader returns to the old one unless the app confirms it.
@@ -40,6 +41,28 @@ static bool read_exact(net_req_t *r, char *buf, size_t len) {
     return true;
 }
 
+// Board tag of a firmware version: the last dot-separated identifier after '+'
+// ("0.1.0+lite" -> "lite", "0.2.0-dev+abc1234.pro" -> "pro", see firmware/CMakeLists.txt).
+// Returns false when there is none.
+static bool board_tag(const char *version, size_t max, char *out, size_t out_size) {
+    size_t n = strnlen(version, max);
+    const char *plus = memchr(version, '+', n);
+    if (!plus) return false;
+    const char *end = version + n;
+    const char *tag = plus + 1;
+    for (const char *p = plus + 1; p < end; p++)
+        if (*p == '.') tag = p + 1;
+    size_t len = (size_t)(end - tag);
+    if (len == 0 || len >= out_size) return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = tag[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    memcpy(out, tag, len);
+    out[len] = 0;
+    return true;
+}
+
 // NULL when the header is acceptable, else a message for the user.
 static const char *check_head(const uint8_t *head, esp_app_desc_t *desc) {
     esp_image_header_t h;
@@ -51,6 +74,12 @@ static const char *check_head(const uint8_t *head, esp_app_desc_t *desc) {
     const esp_app_desc_t *run = esp_app_get_description();
     if (run && strncmp(desc->project_name, run->project_name, sizeof desc->project_name) != 0)
         return "this firmware belongs to another project";
+    // Lite and Pro images share the project name: the board tag in the version tells them
+    // apart. A running firmware without a tag (built before tags existed) accepts any image.
+    char run_tag[16], new_tag[16];
+    if (run && board_tag(run->version, sizeof run->version, run_tag, sizeof run_tag) &&
+        (!board_tag(desc->version, sizeof desc->version, new_tag, sizeof new_tag) || strcmp(run_tag, new_tag) != 0))
+        return "this firmware is built for another board";
     return NULL;
 }
 

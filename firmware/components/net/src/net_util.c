@@ -474,3 +474,52 @@ void net_random_digits(char *out, size_t n, uint32_t (*rng)(void *user), void *u
     }
     out[n] = 0;
 }
+
+// =================================================================== clock ====
+
+int net_parse_unix_time(const char *text, int64_t *sec, int32_t *usec) {
+    if (!text || !sec) return CORE_EINVAL;
+    const char *p = text;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return CORE_EINVAL;  // no sign, no leading dot
+    int64_t s = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (s > NET_TIME_VALID_MAX) return CORE_EINVAL;  // stops the overflow long before int64 does
+        s = s * 10 + (*p - '0');
+        p++;
+    }
+    int32_t us = 0;
+    if (*p == '.') {
+        p++;
+        if (*p < '0' || *p > '9') return CORE_EINVAL;
+        int32_t scale = 100000;
+        while (*p >= '0' && *p <= '9') {
+            us += (int32_t)(*p - '0') * scale;
+            scale /= 10;
+            p++;
+        }
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p) return CORE_EINVAL;  // exponent, unit or garbage
+    if (s < NET_TIME_VALID_MIN || s >= NET_TIME_VALID_MAX) return CORE_EINVAL;
+    *sec = s;
+    if (usec) *usec = us;
+    return CORE_OK;
+}
+
+bool net_time_should_set(int64_t device_s, int64_t client_s) {
+    if (device_s < NET_TIME_VALID_MIN) return true;
+    const int64_t d = device_s > client_s ? device_s - client_s : client_s - device_s;
+    return d > NET_TIME_TOLERANCE_S;
+}
+
+// ==================================================================== text ====
+
+void net_lower_ascii(const char *s, char *out, size_t size) {
+    if (!out || size == 0) return;
+    size_t n = 0;
+    if (s) {
+        for (; s[n] && n + 1 < size; n++) out[n] = lower_ascii(s[n]);
+    }
+    out[n] = 0;
+}

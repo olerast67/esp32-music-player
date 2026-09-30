@@ -5,6 +5,8 @@
 // Two URI handlers are registered: "/api/*" (any method) goes to one dispatcher with its
 // own route table, so unknown paths and wrong methods get JSON errors; "/*" (GET) serves
 // the static files and falls back to index.html for every other path (single-page app).
+// The static files are embedded gzip-compressed (web component) and go out with
+// "Content-Encoding: gzip". Every /api/ answer carries "Cache-Control: no-store".
 // Each API request gets a heap context (net_req_t) so the 8 KB server stack stays free.
 //
 // Request bodies: every read goes through net_body_read(). If a handler answers early
@@ -22,6 +24,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "net_priv.h"
+#include "web_assets.h"
 
 #define HTTP_STACK 8192
 #define HTTP_PRIO 5
@@ -34,13 +37,6 @@
 #define NET_DRAIN_MAX (4u * 1024u * 1024u)
 #define NET_INTERNAL_RESERVE (48 * 1024)  // keep this much internal RAM for Wi-Fi and lwIP
 #define NET_FILE_CHUNK (16 * 1024)
-
-extern const uint8_t index_html_start[] asm("_binary_index_html_start");
-extern const uint8_t index_html_end[] asm("_binary_index_html_end");
-extern const uint8_t app_js_start[] asm("_binary_app_js_start");
-extern const uint8_t app_js_end[] asm("_binary_app_js_end");
-extern const uint8_t style_css_start[] asm("_binary_style_css_start");
-extern const uint8_t style_css_end[] asm("_binary_style_css_end");
 
 static httpd_handle_t s_server;
 static TaskHandle_t s_server_task;
@@ -68,6 +64,7 @@ static const route_t k_routes[] = {
     {"/api/download", HTTP_GET, api_download_get},
     {"/api/library/rescan", HTTP_POST, api_rescan_post},
     {"/api/eq", HTTP_GET, api_eq_get},
+    {"/api/eq", HTTP_PUT, api_eq_put},
     {"/api/eq/preset", HTTP_GET, api_eq_preset_get},
     {"/api/eq/preset", HTTP_PUT, api_eq_preset_put},
     {"/api/eq/preset", HTTP_DELETE, api_eq_preset_delete},
@@ -76,6 +73,7 @@ static const route_t k_routes[] = {
     {"/api/system", HTTP_GET, api_system_get},
     {"/api/ota", HTTP_POST, api_ota_post},
     {"/api/reboot", HTTP_POST, api_reboot_post},
+    {"/api/time", HTTP_POST, api_time_post},
 };
 
 static const char *method_name(int m) {
@@ -502,22 +500,19 @@ static esp_err_t api_dispatch(httpd_req_t *req) {
 static esp_err_t static_get(httpd_req_t *req) {
     s_server_task = xTaskGetCurrentTaskHandle();
     const size_t n = uri_path_len(req->uri);
-    const uint8_t *start = index_html_start, *end = index_html_end;
-    const char *type = "text/html; charset=utf-8";
-    if (path_is(req->uri, n, "/app.js")) {
-        start = app_js_start;
-        end = app_js_end;
-        type = "text/javascript; charset=utf-8";
-    } else if (path_is(req->uri, n, "/style.css")) {
-        start = style_css_start;
-        end = style_css_end;
-        type = "text/css; charset=utf-8";
-    } else if (path_is(req->uri, n, "/favicon.ico")) {
-        httpd_resp_set_status(req, "204 No Content");
+    if (path_is(req->uri, n, "/favicon.ico")) {
+        // index.html declares an empty icon; old bookmarks and some browsers still ask.
+        httpd_resp_set_status(req, "404 Not Found");
         httpd_resp_set_hdr(req, "Cache-Control", "max-age=86400");
         return httpd_resp_send(req, NULL, 0);
     }
-    // Everything else is the single-page app; its router reads location.hash.
+    if (path_is(req->uri, n, "/api")) {
+        // "/api" without the slash is not the page either.
+        send_static_error(req, "404 Not Found", "{\"error\":\"no such API endpoint\"}");
+        return ESP_OK;
+    }
+    web_asset_t a;
+    if (!web_asset_get(req->uri, n, &a)) web_asset_index(&a);  // the single-page app; its router reads location.hash
 
     // "no-cache" + ETag: the browser revalidates every time (cheap 304) and picks up a new
     // web UI right after an OTA update.
@@ -529,9 +524,11 @@ static esp_err_t static_get(httpd_req_t *req) {
         httpd_resp_set_status(req, "304 Not Modified");
         return httpd_resp_send(req, NULL, 0);
     }
-    if (start == index_html_start) httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
-    httpd_resp_set_type(req, type);
-    return httpd_resp_send(req, (const char *)start, (ssize_t)(end - start));
+    if (strcmp(a.path, "/index.html") == 0) httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    // Every browser accepts gzip; the page is never sent uncompressed when the build made .gz files.
+    if (a.gzip) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_type(req, a.mime);
+    return httpd_resp_send(req, (const char *)a.data, (ssize_t)a.size);
 }
 
 // Methods other than GET on non-API paths.

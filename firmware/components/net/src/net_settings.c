@@ -2,6 +2,7 @@
 // Settings and EQ-preset logic of the web API (see net_settings.h).
 #include "net_settings.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "net_fs.h"
@@ -53,6 +54,45 @@ void net_eq_active_name(const settings_t *s, char *out, size_t size) {
     } else {
         copy_utf8(out, size, s->dsp.eq.name, strnlen(s->dsp.eq.name, sizeof s->dsp.eq.name));
     }
+}
+
+static const eq_preset_t *builtin_by_name(const char *name) {
+    for (uint32_t i = 0; i < eq_builtin_count(); i++) {
+        const eq_preset_t *p = eq_builtin_get(i);
+        if (p && strcmp(p->name, name) == 0) return p;
+    }
+    return NULL;
+}
+
+const char *net_eq_source(const settings_t *s) {
+    if (!s) return "custom";
+    if (s->eq_preset_file[0]) return "file";
+    char name[DSP_PRESET_NAME_MAX + 1];
+    copy_utf8(name, sizeof name, s->dsp.eq.name, strnlen(s->dsp.eq.name, sizeof s->dsp.eq.name));
+    return builtin_by_name(name) ? "builtin" : "custom";
+}
+
+int net_eq_select(settings_t *s, const char *eq_dir, const char *name, net_eq_from_t from) {
+    if (!s || !eq_dir || !name || !net_preset_name_valid(name, DSP_PRESET_NAME_MAX - 1)) return CORE_EINVAL;
+    int err = CORE_ENOTFOUND;
+    if (from != NET_EQ_FROM_BUILTIN) {
+        char abs[CORE_PATH_MAX + 8];
+        const int n = snprintf(abs, sizeof abs, "%s/%s.txt", eq_dir, name);
+        if (n < 0 || (size_t)n >= sizeof s->eq_preset_file) return NET_ETOOLONG;
+        eq_preset_t p;
+        err = net_eq_load_file(abs, &p);
+        if (err == CORE_OK) {
+            s->dsp.eq = p;
+            core_strlcpy(s->eq_preset_file, abs, sizeof s->eq_preset_file);
+            return CORE_OK;
+        }
+        if (err != CORE_ENOTFOUND || from == NET_EQ_FROM_FILE) return err;
+    }
+    const eq_preset_t *b = builtin_by_name(name);
+    if (!b) return CORE_ENOTFOUND;
+    s->dsp.eq = *b;
+    s->eq_preset_file[0] = 0;
+    return CORE_OK;
 }
 
 // ================================================================ settings ====

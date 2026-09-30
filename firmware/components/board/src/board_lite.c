@@ -23,6 +23,7 @@
 
 static const board_config_t s_board = {
     .name = "lite-devkitc",
+    .fw_tag = "lite",
     .description = "ESP32-DevKitC-VE + PCM5102A + TPA6132 + ST7789 2.0\"",
     .display =
         {
@@ -57,6 +58,10 @@ static const board_config_t s_board = {
             .freq_khz = 20000,
             .power_en = -1,
             .mux_sel = -1,
+            .power_exp_bit = -1,
+            .mux_exp_bit = -1,
+            .power_on_level = true,
+            .mux_usb_level = true,
         },
     .audio =
         {
@@ -67,6 +72,7 @@ static const board_config_t s_board = {
             .mclk = -1,
             .dac_mute = 4,
             .dac_reset = -1,
+            .dac_reset_exp_bit = -1,
             .amp_enable = -1,
             .has_hw_volume = false,
             .max_sample_rate = 192000,
@@ -96,10 +102,12 @@ static const board_config_t s_board = {
             .adc_gpio = 36,
             .adc_divider = 2.0f,
             .charge_status_gpio = -1,
+            .charge_status_active_low = true,
         },
     .headphone_detect = 39,
     .headphone_detect_active_low = true,
     .usb_detect = -1,
+    .usb_detect_active_high = true,
     .light_sensor_adc = -1,
     .wake_gpio = 12,
     .flash_mb = 8,

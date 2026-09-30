@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // GET /api/status, POST /api/player, POST /api/library/rescan, GET /api/system,
-// POST /api/reboot.
+// POST /api/reboot, POST /api/time.
+//
+// /api/status always carries every field of docs/WEB_API.md, also without a running
+// player or battery gauge, so the web page never has to guess the shape.
+#include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "core/decoder.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
+#include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -58,6 +65,15 @@ bool api_path_busy(net_req_t *r, const char *abs, esp_err_t *res) {
 
 // ================================================================ status ====
 
+// Lower-case codec id for the API ("flac", "mp3", "wavpack"); "" when nothing is open.
+static void codec_id(codec_id_t c, char *out, size_t size) {
+    if (c == CODEC_UNKNOWN || (unsigned)c >= CODEC_COUNT) {
+        out[0] = 0;
+        return;
+    }
+    net_lower_ascii(codec_name(c), out, size);
+}
+
 static void write_player(jw_t *w, const net_req_t *r, const player_status_t *ps) {
     jw_obj_begin(w);
     jw_kv_str(w, "state", state_name(ps->state));
@@ -73,7 +89,9 @@ static void write_player(jw_t *w, const net_req_t *r, const player_status_t *ps)
     jw_kv_uint(w, "duration_ms", ps->duration_ms);
     jw_kv_float(w, "volume_db", ps->volume_db, 1);
     jw_kv_float(w, "volume_max_db", ps->volume_max_db, 1);
-    jw_kv_str(w, "codec", ps->codec != CODEC_UNKNOWN ? codec_name(ps->codec) : "");
+    char codec[16];
+    codec_id(ps->codec, codec, sizeof codec);
+    jw_kv_str(w, "codec", codec);
     // DoP carries 16 DSD bits per PCM frame: report the DSD rate (DSD64 = 2822400).
     const uint32_t rate = ps->src_fmt.dop ? ps->src_fmt.sample_rate * 16u : ps->src_fmt.sample_rate;
     jw_kv_uint(w, "sample_rate", rate);
@@ -97,15 +115,24 @@ static void write_player(jw_t *w, const net_req_t *r, const player_status_t *ps)
 esp_err_t api_status_get(net_req_t *r) {
     const net_config_t *cfg = r->cfg;
     player_t *p = cfg->player ? cfg->player() : NULL;
-    player_status_t *ps = NULL;
+    player_status_t *ps = core_calloc(1, sizeof *ps);
+    if (!ps) return net_send_err_code(r, CORE_ENOMEM, "status");
     if (p) {
-        ps = core_malloc(sizeof *ps);
-        if (!ps) return net_send_err_code(r, CORE_ENOMEM, "status");
         player_get_status(p, ps);
+    } else {
+        // No player (yet): a stopped player with the stored volume and modes.
+        const settings_t *st = cfg->settings ? cfg->settings() : NULL;
+        if (st) {
+            ps->volume_db = st->volume_db;
+            ps->volume_max_db = st->volume_max_db;
+            ps->shuffle = st->shuffle;
+            ps->repeat = st->repeat;
+        }
     }
     battery_status_t bat;
     memset(&bat, 0, sizeof bat);
     if (cfg->battery) cfg->battery(&bat);
+    const bool bat_ok = cfg->battery && bat.present;
     storage_status_t sto;
     memset(&sto, 0, sizeof sto);
     if (cfg->storage) cfg->storage(&sto);
@@ -118,30 +145,22 @@ esp_err_t api_status_get(net_req_t *r) {
     jw_t *w = net_json_begin(r, 200);
     jw_obj_begin(w);
     jw_key(w, "player");
-    if (ps) {
-        write_player(w, r, ps);
-    } else {
-        jw_obj_begin(w);
-        jw_kv_str(w, "state", "stopped");
-        jw_obj_end(w);
-    }
+    write_player(w, r, ps);
     jw_key(w, "battery");
     jw_obj_begin(w);
-    jw_kv_bool(w, "present", cfg->battery && bat.present);
-    if (cfg->battery && bat.present) {
-        jw_kv_uint(w, "percent", bat.percent);
-        jw_kv_bool(w, "charging", bat.charging);
-        jw_kv_bool(w, "usb_power", bat.usb_power);
-        jw_kv_float(w, "volts", bat.volts, 2);
-        jw_kv_uint(w, "hours_left_estimate", bat.hours_left_estimate);
-    }
+    jw_kv_bool(w, "present", bat_ok);
+    jw_kv_uint(w, "percent", bat_ok ? bat.percent : 0);
+    jw_kv_bool(w, "charging", bat_ok && bat.charging);
+    jw_kv_bool(w, "usb_power", bat_ok ? bat.usb_power : false);
+    jw_kv_float(w, "volts", bat_ok ? bat.volts : 0.0f, 2);
+    jw_kv_uint(w, "hours_left_estimate", bat_ok ? bat.hours_left_estimate : 0);
     jw_obj_end(w);
     jw_key(w, "storage");
     jw_obj_begin(w);
     jw_kv_bool(w, "mounted", sto.mounted);
-    jw_kv_uint(w, "total_bytes", sto.total_bytes);
-    jw_kv_uint(w, "free_bytes", sto.free_bytes);
-    jw_kv_str(w, "fs_type", sto.fs_type);
+    jw_kv_uint(w, "total_bytes", sto.mounted ? sto.total_bytes : 0);
+    jw_kv_uint(w, "free_bytes", sto.mounted ? sto.free_bytes : 0);
+    jw_kv_str(w, "fs_type", sto.mounted ? sto.fs_type : "");
     jw_obj_end(w);
     jw_key(w, "wifi");
     jw_obj_begin(w);
@@ -240,25 +259,25 @@ esp_err_t api_player_post(net_req_t *r) {
         }
     } else if (strcmp(c, "shuffle") == 0) {
         if (!a.has_value || !nj_get_bool(&a.value, &b)) {
-            err = "\"shuffle\" needs true or false";
+            err = "\"shuffle\" needs 0 or 1";
         } else {
             player_cmd_set_shuffle(p, b);
         }
     } else if (strcmp(c, "repeat") == 0) {
+        // 0/1/2 as documented; the names of the settings file are accepted too.
         repeat_mode_t m = REPEAT_OFF;
-        bool ok = a.has_value;
-        if (ok && a.value.type == NJ_STRING) {
-            const char *v = a.value.str;
-            if (strcmp(v, "all") == 0) m = REPEAT_ALL;
+        bool ok = false;
+        if (a.has_value) {
+            const char *v = a.value.type == NJ_STRING ? a.value.str : "";
+            ok = true;
+            if (strcmp(v, "off") == 0) m = REPEAT_OFF;
+            else if (strcmp(v, "all") == 0) m = REPEAT_ALL;
             else if (strcmp(v, "one") == 0) m = REPEAT_ONE;
-            else ok = strcmp(v, "off") == 0;
-        } else if (ok && nj_get_int(&a.value, &i) && i >= 0 && i <= 2) {
-            m = (repeat_mode_t)i;
-        } else {
-            ok = false;
+            else if (nj_get_int(&a.value, &i) && i >= 0 && i <= 2) m = (repeat_mode_t)i;
+            else ok = false;
         }
         if (ok) player_cmd_set_repeat(p, m);
-        else err = "\"repeat\" needs \"off\", \"all\" or \"one\"";
+        else err = "\"repeat\" needs 0 (off), 1 (all) or 2 (one)";
     } else if (strcmp(c, "jump") == 0) {
         if (!a.has_value || !nj_get_int(&a.value, &i) || i < 0 || i >= (int64_t)player_queue_count(p)) {
             err = "\"jump\" needs a queue index";
@@ -351,4 +370,51 @@ esp_err_t api_reboot_post(net_req_t *r) {
     const esp_err_t res = net_send_ok(r);
     net_schedule_reboot(REBOOT_DELAY_MS);  // after the answer has left
     return res;
+}
+
+// ================================================================= clock ====
+
+typedef struct {
+    bool has_unix;
+    bool bad;
+    int64_t sec;
+    int32_t usec;
+} time_args_t;
+
+static int time_member(const nj_member_t *m, void *user) {
+    time_args_t *a = user;
+    if (strcmp(m->key, "unix") != 0) return 0;
+    a->has_unix = true;
+    a->bad = (m->type != NJ_NUMBER && m->type != NJ_STRING) || net_parse_unix_time(m->str, &a->sec, &a->usec) != CORE_OK;
+    return 0;
+}
+
+// POST /api/time {"unix": seconds}: the web page sends the browser clock on load. The
+// ESP32 clock starts at 1970 after every boot, so without this the scrobble log would
+// carry useless timestamps. A clock that is already right (within 5 s) is left alone.
+esp_err_t api_time_post(net_req_t *r) {
+    esp_err_t res = ESP_OK;
+    size_t len = 0;
+    char *body = net_body_read_all(r, PLAYER_BODY_MAX, &len, &res);
+    if (!body) return res;
+    time_args_t a = {false, false, 0, 0};
+    const int pe = nj_parse_flat(body, len, time_member, &a);
+    core_free(body);
+    if (pe != CORE_OK || !a.has_unix || a.bad)
+        return net_send_error(r, 400, "expected {\"unix\": seconds since 1970 (UTC), year 2024..2099}");
+
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    const bool set = net_time_should_set((int64_t)now.tv_sec, a.sec);
+    if (set) {
+        const struct timeval tv = {.tv_sec = (time_t)a.sec, .tv_usec = (suseconds_t)a.usec};
+        if (settimeofday(&tv, NULL) != 0) return net_send_error(r, 500, "cannot set the clock");
+        ESP_LOGI(NET_TAG, "clock set from the web page: %" PRId64 " (was %" PRId64 ")", a.sec, (int64_t)now.tv_sec);
+    }
+    jw_t *w = net_json_begin(r, 200);
+    jw_obj_begin(w);
+    jw_kv_bool(w, "ok", true);
+    jw_kv_bool(w, "set", set);
+    jw_obj_end(w);
+    return net_json_end(r);
 }

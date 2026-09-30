@@ -35,6 +35,15 @@ jobs:
       - name: Build
         run: cmake --build host/build --parallel
 
+      # host/CMakeLists.txt adds firmware/components/{audio_out,hmi,net}/test_host, so the
+      # one ctest run below covers the platform components too. Fail loudly if one went missing.
+      - name: Check the component tests are registered
+        run: |
+          for t in test_audio_out test_hmi test_net; do
+            ctest --test-dir host/build -N -R "^${t}\$" | grep -q "Total Tests: 1" \
+              || { echo "::error::$t is not part of the host build"; exit 1; }
+          done
+
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
@@ -66,7 +75,7 @@ jobs:
           retention-days: 30
 
   components:
-    name: Component host tests
+    name: Component host tests (standalone projects)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -78,7 +87,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build gcc
 
       # Every firmware/components/<name>/test_host/ is a standalone CMake project that
-      # tests the portable part of a platform component (audio_out, hmi, net, ...).
+      # tests the portable part of a platform component (audio_out, hmi, net, ...). The
+      # core job runs them inside the host build; this job keeps them working on their own.
       - name: Build and run
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1

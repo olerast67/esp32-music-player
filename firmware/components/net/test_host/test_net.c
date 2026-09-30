@@ -936,8 +936,114 @@ TEST(settings_eq_file) {
     net_fs_rmtree(root, 16);
 }
 
+// PUT /api/eq: select a preset file or a built-in preset.
+TEST(eq_select) {
+    char root[CORE_PATH_MAX], dir[CORE_PATH_MAX], expect[CORE_PATH_MAX];
+    setup_eq_root(root, sizeof root);
+    snprintf(dir, sizeof dir, "%s/.player/eq", root);
+    snprintf(expect, sizeof expect, "%s/HD 600.txt", dir);
+    settings_t s;
+    settings_defaults(&s);
+    CHECK_STR(net_eq_source(&s), "builtin");  // Flat
+    CHECK_STR(net_eq_source(NULL), "custom");
+
+    // A file preset: bands loaded, file linked, the enable flag untouched.
+    CHECK_EQ_INT(net_eq_select(&s, dir, "HD 600", NET_EQ_FROM_ANY), CORE_OK);
+    CHECK_STR(s.eq_preset_file, expect);
+    CHECK_EQ_INT(s.dsp.eq.band_count, 3);
+    CHECK(!s.dsp.eq_enabled);
+    CHECK_STR(net_eq_source(&s), "file");
+    char act[64];
+    net_eq_active_name(&s, act, sizeof act);
+    CHECK_STR(act, "HD 600");
+
+    // A built-in preset clears the file link.
+    CHECK_EQ_INT(net_eq_select(&s, dir, "Bass", NET_EQ_FROM_ANY), CORE_OK);
+    CHECK_STR(s.eq_preset_file, "");
+    CHECK_STR(s.dsp.eq.name, "Bass");
+    CHECK_EQ_INT(s.dsp.eq.band_count, 1);
+    CHECK_STR(net_eq_source(&s), "builtin");
+    net_eq_active_name(&s, act, sizeof act);
+    CHECK_STR(act, "Bass");
+
+    // Failures leave the settings as they are.
+    settings_t before = s;
+    CHECK_EQ_INT(net_eq_select(&s, dir, "Bass", NET_EQ_FROM_FILE), CORE_ENOTFOUND);
+    CHECK_EQ_INT(net_eq_select(&s, dir, "HD 600", NET_EQ_FROM_BUILTIN), CORE_ENOTFOUND);
+    CHECK_EQ_INT(net_eq_select(&s, dir, "missing", NET_EQ_FROM_ANY), CORE_ENOTFOUND);
+    CHECK_EQ_INT(net_eq_select(&s, dir, "bad", NET_EQ_FROM_ANY), CORE_ECORRUPT);  // no filters
+    CHECK_EQ_INT(net_eq_select(&s, dir, "../eq/HD 600", NET_EQ_FROM_ANY), CORE_EINVAL);
+    CHECK_EQ_INT(net_eq_select(&s, dir, "", NET_EQ_FROM_ANY), CORE_EINVAL);
+    CHECK_EQ_INT(net_eq_select(&s, dir, ".hidden", NET_EQ_FROM_ANY), CORE_EINVAL);
+    char longname[80];
+    memset(longname, 'a', 60);
+    longname[60] = 0;
+    CHECK_EQ_INT(net_eq_select(&s, dir, longname, NET_EQ_FROM_ANY), CORE_EINVAL);
+    CHECK(memcmp(&before, &s, sizeof s) == 0);
+
+    // A folder path so long that the file path cannot be stored.
+    static char deep[CORE_PATH_MAX];
+    memset(deep, 'd', sizeof deep - 4);
+    deep[0] = '/';
+    deep[sizeof deep - 4] = 0;
+    CHECK_EQ_INT(net_eq_select(&s, deep, "HD 600", NET_EQ_FROM_FILE), NET_ETOOLONG);
+
+    // The linked file deleted (bands stay): reported as custom under the old name.
+    CHECK_EQ_INT(net_eq_select(&s, dir, "HD 600", NET_EQ_FROM_FILE), CORE_OK);
+    s.eq_preset_file[0] = 0;
+    CHECK_STR(net_eq_source(&s), "custom");
+    net_eq_active_name(&s, act, sizeof act);
+    CHECK_STR(act, "HD 600");
+    net_fs_rmtree(root, 16);
+}
+
+TEST(clock_helpers) {
+    int64_t sec = 0;
+    int32_t us = -1;
+    CHECK_EQ_INT(net_parse_unix_time("1727712000", &sec, &us), CORE_OK);
+    CHECK_EQ_INT(sec, 1727712000);
+    CHECK_EQ_INT(us, 0);
+    CHECK_EQ_INT(net_parse_unix_time(" 1727712000.25 ", &sec, &us), CORE_OK);
+    CHECK_EQ_INT(sec, 1727712000);
+    CHECK_EQ_INT(us, 250000);
+    CHECK_EQ_INT(net_parse_unix_time("1727712000.1234567", &sec, &us), CORE_OK);
+    CHECK_EQ_INT(us, 123456);
+    CHECK_EQ_INT(net_parse_unix_time("1727712000", &sec, NULL), CORE_OK);
+    CHECK_EQ_INT(net_parse_unix_time("1704067200", &sec, NULL), CORE_OK);  // the lower limit itself
+    const char *bad[] = {"", " ", "-1727712000", "+1727712000", "1.7e9", "1727712000.", ".5", "1727712000x",
+                         "1727712000 s", "0", "1703999999", "4102444800", "99999999999999999999999", "abc"};
+    for (size_t i = 0; i < CORE_ARRAY_SIZE(bad); i++) {
+        sec = 42;
+        CHECK_EQ_INT(net_parse_unix_time(bad[i], &sec, &us), CORE_EINVAL);
+        CHECK_EQ_INT(sec, 42);
+    }
+    CHECK_EQ_INT(net_parse_unix_time(NULL, &sec, &us), CORE_EINVAL);
+
+    const int64_t t = 1727712000;
+    CHECK(net_time_should_set(0, t));         // never set since boot (1970)
+    CHECK(net_time_should_set(86400 * 3, t));
+    CHECK(net_time_should_set(NET_TIME_VALID_MIN - 1, t));
+    CHECK(!net_time_should_set(t, t));
+    CHECK(!net_time_should_set(t + 5, t));
+    CHECK(!net_time_should_set(t - 5, t));
+    CHECK(net_time_should_set(t + 6, t));
+    CHECK(net_time_should_set(t - 6, t));
+    CHECK(net_time_should_set(t + 86400, t));
+
+    char out[8];
+    net_lower_ascii("FLAC", out, sizeof out);
+    CHECK_STR(out, "flac");
+    net_lower_ascii("WavPack-Extra", out, sizeof out);
+    CHECK_STR(out, "wavpack");
+    net_lower_ascii(NULL, out, sizeof out);
+    CHECK_STR(out, "");
+    net_lower_ascii("\xD0\x90Z", out, sizeof out);  // non-ASCII bytes stay
+    CHECK_STR(out, "\xD0\x90z");
+}
+
 TEST_MAIN(RUN(json_writer_buffer) RUN(json_writer_streaming) RUN(json_writer_errors) RUN(json_parse_types)
               RUN(json_parse_escapes) RUN(json_parse_rejects) RUN(json_value_helpers) RUN(url_decode) RUN(query_get)
                   RUN(path_resolve) RUN(path_helpers) RUN(content_disposition) RUN(mime_types) RUN(origin_check) RUN(host_check)
                       RUN(wifi_helpers) RUN(fs_list_sort) RUN(fs_mkdirs_rmtree) RUN(fs_rename_replace_atomic)
-                          RUN(fs_receive) RUN(settings_apply) RUN(settings_eq_file))
+                          RUN(fs_receive) RUN(settings_apply) RUN(settings_eq_file) RUN(eq_select)
+                              RUN(clock_helpers))

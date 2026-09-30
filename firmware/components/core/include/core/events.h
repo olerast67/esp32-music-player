@@ -19,13 +19,13 @@ typedef enum {
     EV_VOLUME,              // f = volume dB
     EV_QUEUE_CHANGED,
     EV_PLAYBACK_ERROR,      // a = core_err_t, text = file name
-    EV_SLEEP_TIMER,         // a = seconds left (0 = fired)
+    EV_SLEEP_TIMER,         // a = seconds left (0 = fired and paused, -1 = cancelled)
     // library
     EV_SCAN_PROGRESS,       // a = files seen, b = files total (0 = unknown)
     EV_SCAN_DONE,           // a = tracks in library
     // platform
     EV_BATTERY,             // a = percent, b = 1 if charging, f = volts
-    EV_STORAGE,             // a = 1 mounted, 0 removed/failed
+    EV_STORAGE,             // a = 1 mounted, 0 not mounted; b = 1 mount failed (card error), 0 removed
     EV_HEADPHONES,          // a = 1 plugged
     EV_HOLD,                // a = 1 hold on
     EV_MODE_CHANGED,        // a = output mode (settings.h)

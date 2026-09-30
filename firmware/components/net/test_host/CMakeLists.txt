@@ -2,8 +2,9 @@
 # Host tests for the portable parts of the net component: JSON writer/parser, query
 # strings and path sandboxing, header values, Wi-Fi helpers and the file operations of
 # the web file manager (listing, mkdir -p, recursive delete, uploads through ".part"),
-# and the settings / EQ-preset logic of GET|PUT /api/settings.
-# Standalone so it does not depend on the ESP-IDF build:
+# the settings / EQ-preset logic of GET|PUT /api/settings and PUT /api/eq, and the clock
+# helpers of POST /api/time. host/CMakeLists.txt adds this project to the main host build
+# (one ctest run for everything); it also builds on its own, without ESP-IDF:
 #
 #   cmake -S firmware/components/net/test_host -B host/build-net -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=$PWD/host/cmake/zig-toolchain.cmake  # Windows without a compiler
