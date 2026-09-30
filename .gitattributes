@@ -11,3 +11,6 @@
 *.mp3 binary
 *.ogg binary
 *.wav binary
+
+# Test vectors must stay byte-exact (CRLF, legacy code pages)
+host/tests/data/** -text
