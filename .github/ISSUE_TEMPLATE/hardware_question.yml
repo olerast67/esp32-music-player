@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Вопрос по железу / Hardware question
+description: Сборка, подключение модулей, питание, пайка / Wiring, modules, power, soldering
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Схема Lite и таблица выводов: [hardware/lite](https://github.com/olerast67/esp32-music-player/blob/main/hardware/lite/README.md). Перед вопросом пройдите список первого включения из этого гайда.
+        Lite wiring and pin table: [hardware/lite](https://github.com/olerast67/esp32-music-player/blob/main/hardware/lite/README.md). Go through its first power-on checklist before asking.
+  - type: dropdown
+    id: build
+    attributes:
+      label: Сборка / Build
+      options:
+        - Lite (ESP32-DevKitC-VE)
+        - Lite на другой плате / Lite on another board
+        - Pro rev A
+        - Аудиоплата IEM или Power / IEM or Power audio board
+    validations:
+      required: true
+  - type: textarea
+    id: modules
+    attributes:
+      label: Модули / Modules
+      description: Названия модулей и ссылки на листинги, особенно ЦАП, экран, карта и стабилизатор / Module names and listing links, especially DAC, display, card and regulator
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: Вопрос / Question
+      description: Что не работает или что непонятно в гайде / What does not work or what is unclear in the guide
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Замеры и лог / Measurements and log
+      description: |
+        Напряжение на выводе 3V3 и на аккумуляторе, лог загрузки с последовательного порта (115200 бод).
+        Voltage on the 3V3 pin and the battery, boot log from the serial port (115200 baud).
+      render: shell
+  - type: textarea
+    id: photos
+    attributes:
+      label: Фото / Photos
+      description: Фото проводки с обеих сторон, чтобы были видны подписи выводов / Photos of the wiring from both sides with pin labels readable

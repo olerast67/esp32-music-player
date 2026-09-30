@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Предложение / Feature request
+description: Новая функция или изменение поведения / A new feature or a change in behaviour
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Список запланированного есть в [README](https://github.com/olerast67/esp32-music-player#что-работает-и-что-в-планах) и [CHANGELOG](https://github.com/olerast67/esp32-music-player/blob/main/CHANGELOG.md). Классический ESP32 ограничен по памяти и процессору, поэтому к предложению полезно приложить, как вы будете им пользоваться.
+        Planned features are listed in the [README](https://github.com/olerast67/esp32-music-player/blob/main/README.en.md#what-works-and-what-is-planned). The classic ESP32 is short on RAM and CPU, so describe how you would use the feature.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Задача / Problem
+      description: Что вы хотите сделать и что мешает сейчас / What you want to do and what stops you today
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предложение / Proposal
+      description: Как это могло бы работать на экране, кнопками или в веб-интерфейсе / How it could work on the screen, with the buttons or in the web interface
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область / Area
+      multiple: true
+      options:
+        - Воспроизведение и форматы / Playback and formats
+        - Звук, EQ, DSP / Sound, EQ, DSP
+        - Bluetooth
+        - Медиатека и плейлисты / Library and playlists
+        - Интерфейс и управление / UI and controls
+        - Веб-интерфейс и Wi-Fi / Web interface and Wi-Fi
+        - Питание и автономия / Power and battery life
+        - Железо / Hardware
+        - Документация / Documentation
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Как вы обходитесь сейчас / Current workaround
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Участие / Contribution
+      options:
+        - label: Я готов помочь с кодом или тестом на своём железе / I can help with code or testing on my hardware

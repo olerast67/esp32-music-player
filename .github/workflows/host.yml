@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+# Core modules, UI and unit tests on a PC, with AddressSanitizer and UBSan.
+# The same C sources run on the ESP32; see host/CMakeLists.txt.
+name: Host tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core, UI and simulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build gcc g++
+
+      - name: Configure
+        run: cmake -S host -B host/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPLAYER_SANITIZE=ON
+
+      - name: Build
+        run: cmake --build host/build --parallel
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir host/build --output-on-failure
+
+      - name: Render UI screenshots
+        id: screenshots
+        if: hashFiles('host/sim/scripts/tour.txt') != ''
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          if [ ! -x host/build/player_sim ]; then
+            echo "player_sim was not built (no UI sources yet), skipping the screenshots"
+            exit 0
+          fi
+          mkdir -p host/build/screenshots
+          host/build/player_sim host/sim/scripts/tour.txt host/build/screenshots
+          ls -l host/build/screenshots
+
+      - name: Upload screenshots
+        if: steps.screenshots.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-screenshots
+          path: host/build/screenshots/*.png
+          if-no-files-found: ignore
+          retention-days: 30
+
+  components:
+    name: Component host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build gcc
+
+      # Every firmware/components/<name>/test_host/ is a standalone CMake project that
+      # tests the portable part of a platform component (audio_out, hmi, net, ...).
+      - name: Build and run
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          found=0
+          for dir in firmware/components/*/test_host; do
+            [ -f "$dir/CMakeLists.txt" ] || continue
+            found=1
+            name=$(basename "$(dirname "$dir")")
+            echo "::group::$name"
+            cmake -S "$dir" -B "build-host/$name" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer" \
+              "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+            cmake --build "build-host/$name"
+            ctest --test-dir "build-host/$name" --output-on-failure
+            echo "::endgroup::"
+          done
+          [ "$found" = 1 ] || echo "no component host tests found"

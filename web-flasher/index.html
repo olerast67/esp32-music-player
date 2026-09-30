@@ -1,0 +1,267 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>esp32-music-player: прошивка из браузера</title>
+<meta name="description" content="Запись прошивки esp32-music-player в плату ESP32 из браузера через USB. Flash the esp32-music-player firmware to an ESP32 board from the browser over USB.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23FF7A45'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23111214' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%23111214'/%3E%3C/svg%3E">
+<script>
+  // Language before the first paint: saved choice, else the browser language.
+  (function () {
+    var lang = null;
+    try { lang = localStorage.getItem("flasher-lang"); } catch (e) { /* storage blocked */ }
+    if (lang !== "ru" && lang !== "en") {
+      lang = /^ru|^be|^uk|^kk/i.test(navigator.language || "") ? "ru" : "en";
+    }
+    document.documentElement.lang = lang;
+  })();
+</script>
+<!-- ESP Web Tools 10.4.0, pinned. The hash covers the entry file; it loads its dialog chunks
+     from the same pinned version. To update: change the version and recompute with
+     curl -fsSL <url> | openssl dgst -sha384 -binary | openssl base64 -A -->
+<script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js"
+        integrity="sha384-9XfyvAabgkISlB/Xb3OpshGKpZx0TOt5Mmu78SeiNU3so/p4o2s9m66vy6Utdnom"
+        crossorigin="anonymous"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #F4F4F2;
+    --surface: #FFFFFF;
+    --text: #15171A;
+    --text-dim: #5F6670;
+    --line: #DCDDD8;
+    --accent: #E8572A;
+    --on-accent: #FFFFFF;
+    --warn-bg: #FFF4DC;
+    --warn-text: #6B4A00;
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0E0F12;
+      --surface: #17191E;
+      --text: #F2F3F5;
+      --text-dim: #9AA0AA;
+      --line: #2A2D34;
+      --accent: #FF7A45;
+      --on-accent: #111214;
+      --warn-bg: #2E2410;
+      --warn-text: #FFC247;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { accent-color: var(--accent); }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.55 Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  html[lang="ru"] [data-lang="en"], html[lang="en"] [data-lang="ru"] { display: none !important; }
+  main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; }
+  h1 { font-size: clamp(26px, 5vw, 36px); line-height: 1.15; margin: 8px 0 12px; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; margin: 0 0 6px; }
+  h3 { font-size: 17px; margin: 32px 0 8px; }
+  p { margin: 0 0 12px; }
+  a { color: var(--accent); }
+  .lead { color: var(--text-dim); max-width: 60ch; }
+  .lang { display: flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; flex: none; margin-top: 12px; }
+  .lang button {
+    font: inherit; font-size: 14px; padding: 4px 12px; border: 0; background: transparent; color: var(--text-dim); cursor: pointer;
+  }
+  .lang button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+  .cards { display: grid; gap: 16px; margin-top: 24px; }
+  @media (min-width: 640px) { .cards { grid-template-columns: 1fr 1fr; } }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .card p { color: var(--text-dim); font-size: 15px; }
+  .card .version { font-size: 14px; color: var(--text-dim); margin-top: auto; }
+  .btn {
+    font: inherit; font-weight: 600; font-size: 16px; padding: 12px 18px; border-radius: 10px; border: 0;
+    background: var(--accent); color: var(--on-accent); cursor: pointer; width: 100%;
+  }
+  .btn:focus-visible, .lang button:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+  .btn.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  .note {
+    background: var(--warn-bg); color: var(--warn-text); border-radius: 10px; padding: 12px 14px; font-size: 15px; margin: 16px 0 0;
+  }
+  .missing { font-size: 15px; color: var(--text-dim); border: 1px dashed var(--line); border-radius: 10px; padding: 12px; }
+  ol, ul { padding-left: 22px; margin: 0 0 12px; }
+  li { margin: 4px 0; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
+  footer { margin-top: 40px; font-size: 14px; color: var(--text-dim); border-top: 1px solid var(--line); padding-top: 16px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>
+        <span data-lang="ru">Прошивка плеера из браузера</span>
+        <span data-lang="en">Flash the player from your browser</span>
+      </h1>
+      <p class="lead" data-lang="ru">esp32-music-player это открытый музыкальный плеер на ESP32. Страница записывает прошивку в плату через USB-кабель, ставить программы на компьютер не нужно.</p>
+      <p class="lead" data-lang="en">esp32-music-player is an open-source music player built on the ESP32. This page writes the firmware to the board over a USB cable, with nothing to install on the computer.</p>
+    </div>
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-set-lang="ru" aria-pressed="false">RU</button>
+      <button type="button" data-set-lang="en" aria-pressed="false">EN</button>
+    </div>
+  </header>
+
+  <p class="note" id="no-serial" hidden>
+    <span data-lang="ru">Этот браузер не умеет работать с USB-портом (Web Serial). Откройте страницу в Chrome или Edge на компьютере.</span>
+    <span data-lang="en">This browser has no access to USB serial ports (Web Serial). Open the page in Chrome or Edge on a computer.</span>
+  </p>
+  <p class="note" id="insecure" hidden>
+    <span data-lang="ru">Страница открыта как файл. Запустите в папке страницы <code>python -m http.server 8000</code> и откройте <code>http://localhost:8000</code>.</span>
+    <span data-lang="en">The page is opened as a file. Run <code>python -m http.server 8000</code> in the page folder and open <code>http://localhost:8000</code>.</span>
+  </p>
+
+  <section class="cards">
+    <article class="card" data-board="lite">
+      <h2>Lite</h2>
+      <p data-lang="ru">Espressif ESP32-DevKitC-VE (ESP32-WROVER-E, 8 МБ flash, 8 МБ PSRAM) и модули с AliExpress по схеме из гайда по сборке.</p>
+      <p data-lang="en">Espressif ESP32-DevKitC-VE (ESP32-WROVER-E, 8 MB flash, 8 MB PSRAM) with AliExpress modules wired as in the build guide.</p>
+      <esp-web-install-button manifest="manifest-lite.json">
+        <button slot="activate" class="btn" type="button">
+          <span data-lang="ru">Установить Lite</span><span data-lang="en">Install Lite</span>
+        </button>
+        <span slot="unsupported"></span>
+        <span slot="not-allowed"></span>
+      </esp-web-install-button>
+      <p class="missing" hidden>
+        <span data-lang="ru">В этой копии страницы нет файла прошивки для Lite.</span>
+        <span data-lang="en">This copy of the page has no Lite firmware file.</span>
+      </p>
+      <p class="version"><span data-lang="ru">Версия</span><span data-lang="en">Version</span> <span data-version>…</span></p>
+    </article>
+
+    <article class="card" data-board="pro">
+      <h2>Pro</h2>
+      <p data-lang="ru">Своя плата Pro rev A на ESP32-WROVER-E N16R8 (16 МБ flash) со сменной аудиоплатой. Плата в разработке, сборка нужна владельцам прототипов.</p>
+      <p data-lang="en">The Pro rev A board with ESP32-WROVER-E N16R8 (16 MB flash) and a swappable audio board. The board is in development; this build is for prototype owners.</p>
+      <esp-web-install-button manifest="manifest-pro.json">
+        <button slot="activate" class="btn secondary" type="button">
+          <span data-lang="ru">Установить Pro</span><span data-lang="en">Install Pro</span>
+        </button>
+        <span slot="unsupported"></span>
+        <span slot="not-allowed"></span>
+      </esp-web-install-button>
+      <p class="missing" hidden>
+        <span data-lang="ru">В этой копии страницы нет файла прошивки для Pro.</span>
+        <span data-lang="en">This copy of the page has no Pro firmware file.</span>
+      </p>
+      <p class="version"><span data-lang="ru">Версия</span><span data-lang="en">Version</span> <span data-version>…</span></p>
+    </article>
+  </section>
+
+  <section>
+    <h3><span data-lang="ru">Как записать</span><span data-lang="en">How to flash</span></h3>
+    <ol data-lang="ru">
+      <li>Выключите питание от аккумулятора выключателем плеера. Плата должна получать питание только от USB.</li>
+      <li>Подключите плату к компьютеру кабелем USB с передачей данных. Кабель только для зарядки не подойдёт.</li>
+      <li>Нажмите кнопку своей сборки и выберите порт. У DevKitC он называется CP210x или USB to UART.</li>
+      <li>Дождитесь конца записи. Запись занимает 1-2 минуты, потом плата перезагрузится.</li>
+    </ol>
+    <ol data-lang="en">
+      <li>Switch the battery off with the player's power switch. The board must be powered from USB only.</li>
+      <li>Connect the board to the computer with a USB data cable. A charge-only cable will not show a port.</li>
+      <li>Press the button for your build and pick the port. On the DevKitC it is called CP210x or USB to UART.</li>
+      <li>Wait until writing finishes. It takes 1-2 minutes, then the board restarts.</li>
+    </ol>
+
+    <h3><span data-lang="ru">Что сотрётся</span><span data-lang="en">What gets erased</span></h3>
+    <p data-lang="ru">Запись заменяет прошивку и внутреннюю память настроек платы, в ней лежат пары Bluetooth-наушников. Музыка, медиатека, плейлисты и настройки плеера хранятся на карте памяти и остаются на месте.</p>
+    <p data-lang="en">Flashing replaces the firmware and the board's internal settings storage, which holds the Bluetooth headphone pairings. Music, the library index, playlists and player settings live on the memory card and stay untouched.</p>
+
+    <h3><span data-lang="ru">Если порт не появился</span><span data-lang="en">If no port shows up</span></h3>
+    <ul data-lang="ru">
+      <li>На Windows поставьте драйвер CP210x с сайта Silicon Labs.</li>
+      <li>Если запись не начинается, зажмите кнопку BOOT на плате, нажмите EN и отпустите BOOT.</li>
+      <li>Остальные случаи разобраны в <a href="https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/troubleshooting.md">решении проблем</a>.</li>
+    </ul>
+    <ul data-lang="en">
+      <li>On Windows, install the CP210x driver from Silicon Labs.</li>
+      <li>If writing does not start, hold the BOOT button on the board, press EN, then release BOOT.</li>
+      <li>Other cases are covered in <a href="https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/troubleshooting.md">troubleshooting</a>.</li>
+    </ul>
+
+    <h3><span data-lang="ru">Браузеры</span><span data-lang="en">Browsers</span></h3>
+    <p data-lang="ru">Запись работает в Chrome и Edge на компьютере с Windows, macOS или Linux. Firefox указан на странице ESP Web Tools, в нём мы запись пока не проверяли. На телефонах, iPhone и iPad записать прошивку из браузера нельзя.</p>
+    <p data-lang="en">Flashing works in Chrome and Edge on a Windows, macOS or Linux computer. The ESP Web Tools page lists Firefox too; we have not tested it there yet. Phones, iPhone and iPad cannot flash firmware from a browser.</p>
+  </section>
+
+  <footer>
+    <p>
+      <a href="https://github.com/olerast67/esp32-music-player"><span data-lang="ru">Исходный код</span><span data-lang="en">Source code</span></a> ·
+      <a href="https://github.com/olerast67/esp32-music-player/blob/main/hardware/lite/README.md"><span data-lang="ru">Сборка Lite</span><span data-lang="en">Lite build guide</span></a> ·
+      <a href="https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/flashing.md"><span data-lang="ru">Другие способы прошивки</span><span data-lang="en">Other ways to flash</span></a> ·
+      <a href="https://github.com/olerast67/esp32-music-player/releases"><span data-lang="ru">Релизы</span><span data-lang="en">Releases</span></a>
+    </p>
+    <p data-lang="ru">Прошивка распространяется под лицензией Apache-2.0. Запись выполняет ESP Web Tools 10.4.0 (Apache-2.0).</p>
+    <p data-lang="en">The firmware is licensed under Apache-2.0. Flashing is done by ESP Web Tools 10.4.0 (Apache-2.0).</p>
+  </footer>
+</main>
+
+<script>
+  (function () {
+    var root = document.documentElement;
+
+    function setLang(lang) {
+      root.lang = lang;
+      document.title = lang === "ru" ? "esp32-music-player: прошивка из браузера" : "esp32-music-player: browser flasher";
+      document.querySelectorAll("[data-set-lang]").forEach(function (b) {
+        b.setAttribute("aria-pressed", String(b.getAttribute("data-set-lang") === lang));
+      });
+      try { localStorage.setItem("flasher-lang", lang); } catch (e) { /* storage blocked */ }
+    }
+    document.querySelectorAll("[data-set-lang]").forEach(function (b) {
+      b.addEventListener("click", function () { setLang(b.getAttribute("data-set-lang")); });
+    });
+    setLang(root.lang === "en" ? "en" : "ru");
+
+    if (location.protocol === "file:") {
+      document.getElementById("insecure").hidden = false;
+    } else if (!("serial" in navigator)) {
+      document.getElementById("no-serial").hidden = false;
+    }
+
+    // Show the version from each manifest and hide the button when the image is missing
+    // (the template page in the repository has no firmware next to it).
+    function markMissing(card) {
+      var btn = card.querySelector("esp-web-install-button");
+      if (btn) btn.hidden = true;
+      card.querySelector(".missing").hidden = false;
+      card.querySelector(".version").hidden = true;
+    }
+    document.querySelectorAll(".card[data-board]").forEach(function (card) {
+      var board = card.getAttribute("data-board");
+      if (location.protocol === "file:") { markMissing(card); return; }
+      fetch("manifest-" + board + ".json", { cache: "no-store" })
+        .then(function (res) {
+          if (!res.ok) throw new Error("manifest " + res.status);
+          return res.json().then(function (man) { return { man: man, url: res.url }; });
+        })
+        .then(function (r) {
+          card.querySelector("[data-version]").textContent = r.man.version || "?";
+          var build = (r.man.builds || [])[0] || {};
+          var part = (build.parts || [])[0];
+          if (!part) throw new Error("no parts");
+          return fetch(new URL(part.path, r.url), { method: "HEAD", cache: "no-store" });
+        })
+        .then(function (head) { if (!head.ok) markMissing(card); })
+        .catch(function () { markMissing(card); });
+    });
+  })();
+</script>
+</body>
+</html>

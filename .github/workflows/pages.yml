@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Deploys the web flasher (web-flasher/ plus the images and manifests of a release) to
+# GitHub Pages: https://<owner>.github.io/<repository>/
+#
+# GitHub Pages works for public repositories on every plan. For a private repository it
+# needs a paid plan (GitHub Pro, Team or Enterprise), and the published site is public
+# even then, unless the organization uses Enterprise Cloud access control.
+# Without Pages, use the web flasher zip attached to every release: unpack it, run
+# `python -m http.server 8000` in the folder and open http://localhost:8000.
+#
+# To enable:
+#   1. Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
+#   2. Settings -> Secrets and variables -> Actions -> Variables: PAGES_ENABLED = true.
+# release.yml then calls this workflow after each release. It can also be run by hand
+# (Actions -> Web flasher -> Run workflow) to redeploy the latest release.
+# A release published by release.yml does not trigger "release" events for other
+# workflows (GITHUB_TOKEN rule), which is why release.yml calls this file directly.
+name: Web flasher
+
+on:
+  release:
+    types: [published]   # releases created by hand in the GitHub UI
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to deploy (empty: the latest release)"
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Assemble the site
+    if: vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download release images and manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if [ -z "${TAG:-}" ]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          echo "Deploying $TAG"
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern 'manifest-*.json' --pattern '*-full.bin'
+          python tools/release/make_release.py site --dist dist --out _site
+          ls -lR _site
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

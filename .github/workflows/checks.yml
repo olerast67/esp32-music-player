@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# Licensing and repository hygiene: forbidden licenses in the code, REUSE compliance,
+# workflow syntax, relative links in the documentation, tests of the release tools.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  licenses:
+    name: Forbidden licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Self-test of the scanner
+        run: python tools/check_licenses.py --self-test
+      - name: Scan firmware/ and host/
+        run: python tools/check_licenses.py
+
+  dco:
+    name: DCO sign-off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Every commit has Signed-off-by
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            author=$(git log -1 --format='%an <%ae>' "$c")
+            if ! git log -1 --format=%B "$c" | grep -qiF "Signed-off-by: $author"; then
+              echo "::error::$(git log -1 --format='%h %s' "$c"): no 'Signed-off-by: $author' line"
+              missing=1
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "Sign the commits with 'git rebase --signoff $BASE' and push again (CONTRIBUTING.md, DCO)."
+            exit 1
+          fi
+          echo "all commits are signed off"
+
+  reuse:
+    name: REUSE compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: fsfe/reuse-action@v6
+
+  docs-and-tools:
+    name: Docs links, workflows, release tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: python -m pip install --disable-pip-version-check pyyaml
+      - name: Relative links in Markdown
+        run: python .github/scripts/check_links.py
+      - name: Workflow and issue template syntax
+        run: |
+          python - <<'EOF'
+          import glob, sys, yaml
+          bad = 0
+          for path in sorted(glob.glob(".github/**/*.yml", recursive=True)):
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      yaml.safe_load(f)
+              except yaml.YAMLError as e:
+                  print(f"{path}: {e}")
+                  bad += 1
+          sys.exit(1 if bad else 0)
+          EOF
+      - name: Web flasher manifests
+        run: |
+          python - <<'EOF'
+          import json, sys
+          for board in ("lite", "pro"):
+              with open(f"web-flasher/manifest-{board}.json", encoding="utf-8") as f:
+                  man = json.load(f)
+              part = man["builds"][0]["parts"][0]
+              assert man["builds"][0]["chipFamily"] == "ESP32", board
+              assert part["offset"] == 0 and part["path"].startswith("firmware/"), board
+          print("manifests ok")
+          EOF
+      - name: Release tool tests
+        run: python -m unittest discover -s tools/release -v

@@ -1,0 +1,202 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- app.js fills data-t, data-ta ("attr:key") and data-ico -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Плеер</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 6v12l-9-6z" fill="currentColor"/><path d="M6 6v12"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path d="M5 6v12l9-6z" fill="currentColor"/><path d="M18 6v12"/></symbol>
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18V6L7.5 9.5zm11.5-.5a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+<symbol id="i-note" viewBox="0 0 24 24"><path d="M9 17.5v-12l10-2v12"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zm8 0v4h4"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M4 20h16"/></symbol>
+<symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zm9-13 4 4"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16m-10 0V4h4v3M6 7l1 13h10l1-13"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5 10 17l9-10"/></symbol>
+<symbol id="i-bat" viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 10.5v3"/></symbol>
+<symbol id="i-sd" viewBox="0 0 24 24"><path d="M9 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V6zm1 4v3m3-3v3m3-3v3"/></symbol>
+<symbol id="i-disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></symbol>
+<symbol id="i-eq" viewBox="0 0 24 24"><path d="M6 4v16M12 4v16M18 4v16M4 14h4m2-6h4m2 8h4"/></symbol>
+<symbol id="i-set" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="15" cy="7" r="2.5" fill="currentColor"/><circle cx="9" cy="17" r="2.5" fill="currentColor"/></symbol>
+<symbol id="i-log" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01m-.01 6h.01m-.01 6h.01"/></symbol>
+<symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 3v3m4-3v3m-4 12v3m4-3v3M3 10h3m-3 4h3m12-4h3m-3 4h3"/></symbol>
+<symbol id="i-chev" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+</svg>
+<a class="skip" href="#main" data-t="skip"></a>
+<header class="top">
+<div class="hrow">
+  <div class="brand"><span id="conn" class="dot" role="img"></span><span data-t="player"></span></div>
+  <button id="lang" class="btn sm"></button>
+</div>
+<nav class="tabs" data-ta="aria-label:sections">
+  <a href="#now" data-view="now"><i data-ico="note"></i><span data-t="nav_now"></span></a>
+  <a href="#files" data-view="files"><i data-ico="folder"></i><span data-t="nav_files"></span></a>
+  <a href="#lib" data-view="lib"><i data-ico="disc"></i><span data-t="nav_lib"></span></a>
+  <a href="#eq" data-view="eq"><i data-ico="eq"></i><span data-t="nav_eq"></span></a>
+  <a href="#set" data-view="set"><i data-ico="set"></i><span data-t="nav_set"></span></a>
+  <a href="#scr" data-view="scr"><i data-ico="log"></i><span data-t="nav_scr"></span></a>
+  <a href="#sys" data-view="sys"><i data-ico="chip"></i><span data-t="nav_sys"></span></a>
+</nav>
+</header>
+<div id="offline" class="banner" hidden><span id="off-t"></span><button id="retry" class="btn sm" data-t="retry"></button></div>
+<p id="live" class="sr" aria-live="assertive"></p>
+<main id="main" tabindex="-1">
+
+<section id="v-now" class="view" hidden>
+  <div class="card np">
+    <h2 id="np-title" class="np-t"></h2>
+    <p id="np-sub" class="dim"></p>
+    <div id="np-badges" class="badges"></div>
+    <div>
+      <input id="np-seek" type="range" min="0" max="0" value="0" data-ta="aria-label:position">
+      <div class="times"><span id="np-pos">0:00</span><span id="np-dur">0:00</span></div>
+    </div>
+    <div class="ctl">
+      <button id="np-prev" class="ib lg" data-ta="aria-label:prev,title:prev"><i data-ico="prev"></i></button>
+      <button id="np-play" class="ib pri"><i data-ico="play"></i></button>
+      <button id="np-next" class="ib lg" data-ta="aria-label:next,title:next"><i data-ico="next"></i></button>
+    </div>
+    <div class="vol">
+      <label for="np-vol" class="ib"><i data-ico="vol"></i><span class="sr" data-t="volume"></span></label>
+      <input id="np-vol" type="range" min="-60" max="0" step="0.5" value="-20">
+      <output id="np-vol-v" for="np-vol"></output>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h3><i data-ico="bat"></i><span id="st-bat"></span></h3><p id="st-bat2" class="dim"></p></div>
+    <div class="card"><h3><i data-ico="sd"></i><span id="st-sd"></span></h3><div class="bar"><i id="st-sd-bar"></i></div><p id="st-sd2" class="dim"></p></div>
+  </div>
+</section>
+
+<section id="v-files" class="view" hidden>
+  <h2 data-t="nav_files"></h2>
+  <div class="tools">
+    <button id="f-up" class="btn pri"><i data-ico="up"></i><span data-t="up_files"></span></button>
+    <button id="f-updir" class="btn" data-t="up_dir"></button>
+    <button id="f-mkdir" class="btn" data-t="mkdir"></button>
+    <input id="f-in" type="file" multiple hidden>
+    <input id="f-indir" type="file" multiple webkitdirectory hidden>
+  </div>
+  <div id="q" class="card" hidden>
+    <div class="qh">
+      <h3 id="q-title" aria-live="polite"></h3>
+      <div class="tools">
+        <button id="q-retry" class="btn sm" data-t="q_retry" hidden></button>
+        <button id="q-clear" class="btn sm" data-t="q_clear" hidden></button>
+        <button id="q-cancel" class="btn sm danger" data-t="q_cancel"></button>
+      </div>
+    </div>
+    <p id="q-sum" class="dim"></p>
+    <div class="bar"><i id="q-bar"></i></div>
+    <ul id="q-list" class="list q-list"></ul>
+  </div>
+  <nav id="f-crumbs" class="crumbs" data-ta="aria-label:path"></nav>
+  <div id="f-drop" class="card drop">
+    <ul id="f-list" class="list"></ul>
+    <p id="f-empty" class="empty dim" data-t="empty_dir" hidden></p>
+  </div>
+  <p class="dim small" data-t="up_note"></p>
+</section>
+
+<section id="v-lib" class="view" hidden>
+  <h2 data-t="nav_lib"></h2>
+  <div class="card">
+    <h3 id="lib-state" aria-live="polite"></h3>
+    <p id="lib-info" class="dim"></p>
+    <div id="lib-bar" class="bar ind" hidden><i></i></div>
+    <div class="tools"><button id="lib-quick" class="btn pri" data-t="lib_quick"></button><button id="lib-full" class="btn" data-t="lib_full"></button></div>
+    <p class="dim small" data-t="lib_note"></p>
+  </div>
+</section>
+
+<section id="v-eq" class="view" hidden>
+  <h2 data-t="nav_eq"></h2>
+  <div class="card">
+    <div class="qh"><h3 id="eq-state" aria-live="polite"></h3><button id="eq-off" class="btn sm" data-t="eq_off" hidden></button></div>
+    <ul id="eq-list" class="list"></ul>
+    <p id="eq-none" class="empty dim" data-t="eq_none" hidden></p>
+  </div>
+  <div id="eq-ed" class="card">
+    <h3 data-t="eq_ed"></h3>
+    <p class="dim small" data-t="eq_hint"></p>
+    <div class="field"><label for="eq-name" data-t="eq_name"></label><input id="eq-name" type="text" maxlength="47" autocomplete="off"></div>
+    <div class="field"><label for="eq-text" data-t="eq_text"></label><textarea id="eq-text" rows="7" spellcheck="false" placeholder="Preamp: -6.3 dB&#10;Filter 1: ON PK Fc 105 Hz Gain -2.9 dB Q 0.70"></textarea></div>
+    <canvas id="eq-cv" class="eq-cv" role="img"></canvas>
+    <p id="eq-sum" class="dim" aria-live="polite"></p>
+    <div class="tools end">
+      <button id="eq-open" class="btn" data-t="eq_openf"></button>
+      <button id="eq-save" class="btn pri" data-t="eq_save"></button>
+      <input id="eq-file" type="file" accept=".txt,text/plain" hidden>
+    </div>
+  </div>
+</section>
+
+<section id="v-set" class="view" hidden>
+  <h2 data-t="nav_set"></h2>
+  <form id="set-form" novalidate>
+    <div id="set-body"></div>
+    <div class="savebar">
+      <span id="set-n" class="dim small" aria-live="polite"></span>
+      <button id="set-reset" class="btn" type="button" data-t="reset" disabled></button>
+      <button id="set-save" class="btn pri" data-t="save" disabled></button>
+    </div>
+  </form>
+</section>
+
+<section id="v-scr" class="view" hidden>
+  <h2 data-t="nav_scr"></h2>
+  <div class="card">
+    <h3 id="scr-state"></h3>
+    <p class="dim" data-t="scr_note"></p>
+    <div class="tools">
+      <a class="btn pri" href="/api/scrobbles" download=".scrobbler.log"><i data-ico="down"></i><span data-t="download"></span></a>
+      <button id="scr-clr" class="btn danger" data-t="scr_clr"></button>
+    </div>
+  </div>
+</section>
+
+<section id="v-sys" class="view" hidden>
+  <h2 data-t="nav_sys"></h2>
+  <div class="card">
+    <h3 id="sys-fw"></h3>
+    <dl id="sys-dl" class="kv"></dl>
+    <div class="tools"><button id="sys-reboot" class="btn danger" data-t="reboot"></button></div>
+  </div>
+  <div class="card">
+    <h3 data-t="ota_t"></h3>
+    <p class="dim" data-t="ota_note"></p>
+    <div class="tools">
+      <button id="ota-pick" class="btn" data-t="ota_pick"></button>
+      <button id="ota-go" class="btn pri" data-t="ota_go" disabled></button>
+      <input id="ota-in" type="file" accept=".bin" hidden>
+    </div>
+    <p id="ota-file" class="dim"></p>
+    <div id="ota-prog" hidden><div class="bar"><i id="ota-bar"></i></div><p id="ota-st" class="dim" aria-live="polite"></p></div>
+  </div>
+</section>
+</main>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<dialog id="dlg" aria-labelledby="dlg-m">
+  <form method="dialog">
+    <p id="dlg-m"></p>
+    <input id="dlg-i" type="text" autocomplete="off" hidden>
+    <div class="tools end"><button id="dlg-no" class="btn" type="button" data-t="cancel"></button><button id="dlg-ok" class="btn pri" value="1">OK</button></div>
+  </form>
+</dialog>
+</body>
+</html>

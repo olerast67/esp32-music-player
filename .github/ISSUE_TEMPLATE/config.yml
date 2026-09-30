@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: false
+contact_links:
+  - name: Обсуждения / Discussions
+    url: https://github.com/olerast67/esp32-music-player/discussions
+    about: Вопросы, фото сборок, идеи до оформления задачи / Questions, build photos, ideas before they become an issue
+  - name: Уязвимость / Security vulnerability
+    url: https://github.com/olerast67/esp32-music-player/security/advisories/new
+    about: Сообщить приватно, без публичной задачи / Report privately, without a public issue
+  - name: Решение проблем / Troubleshooting
+    url: https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/troubleshooting.md
+    about: Карта, шипение, Bluetooth, прошивка, перезагрузки / Card, hiss, Bluetooth, flashing, reboots

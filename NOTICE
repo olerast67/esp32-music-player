@@ -1,0 +1,53 @@
+esp32-music-player
+Copyright 2026 The esp32-music-player contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Hardware design files in hardware/ are licensed under CERN-OHL-S-2.0 and the
+documentation in docs/ under CC-BY-SA-4.0. The full license texts are in the
+LICENSES/ directory, and REUSE.toml lists which license applies to which path.
+
+This product includes third-party components. Their licenses permit
+redistribution in source and binary form; the notices they require follow.
+The complete list with versions and links is in THIRD_PARTY.md.
+
+-------------------------------------------------------------------------------
+ESP-IDF (Espressif IoT Development Framework) and espressif/mdns
+Copyright 2015-2026 Espressif Systems (Shanghai) CO LTD
+Licensed under the Apache License, Version 2.0.
+ESP-IDF bundles components under other permissive licenses (for example lwIP,
+FreeRTOS, FatFs, newlib, wpa_supplicant). Their notices are listed in the
+ESP-IDF documentation, section "Copyrights and Licenses":
+https://docs.espressif.com/projects/esp-idf/en/latest/esp32/COPYRIGHT.html
+
+-------------------------------------------------------------------------------
+LVGL (Light and Versatile Graphics Library)
+Copyright (c) 2025 LVGL Kft
+Licensed under the MIT License (LICENSES/MIT.txt).
+The firmware enables the TJpgDec JPEG decoder bundled with LVGL:
+TJpgDec, Copyright (C) ChaN (http://elm-chan.org/fsw/tjpgd/), free software
+with no restriction on use; redistributions of source code must retain the
+copyright notice.
+
+-------------------------------------------------------------------------------
+dr_flac, Copyright 2023 David Reid
+Used under the terms of MIT No Attribution (LICENSES/MIT-0.txt); the author
+also offers it under the Unlicense.
+
+minimp3, by lieff (https://github.com/lieff/minimp3)
+Dedicated to the public domain under CC0 1.0 Universal (LICENSES/CC0-1.0.txt).
+
+stb_vorbis and stb_image_write, Copyright (c) 2017 Sean Barrett
+Used under the terms of the MIT License (LICENSES/MIT.txt); the author also
+offers them under the Unlicense.
+
+-------------------------------------------------------------------------------
+Inter typeface, Copyright (c) 2016 The Inter Project Authors
+(https://github.com/rsms/inter)
+Licensed under the SIL Open Font License, Version 1.1 (LICENSES/OFL-1.1.txt).
+The firmware contains bitmap fonts rendered from Inter; they are a modified
+version of the Font Software and carry the same license.
+
+Font Awesome Free 5, by Fonticons, Inc. (https://fontawesome.com)
+Icons licensed under CC BY 4.0 (LICENSES/CC-BY-4.0.txt), font files under the
+SIL Open Font License 1.1. The firmware contains a subset of the icons
+rendered as bitmaps.

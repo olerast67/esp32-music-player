@@ -1,0 +1,92 @@
+# UI tour: renders docs/screenshots/*.png at 2x (640x480).
+#   host/build/player_sim host/sim/scripts/tour.txt docs/screenshots
+# or: cmake --build host/build --target screenshots
+scale 2
+wait 1200
+
+# ---- main menu and Now Playing -------------------------------------------------
+open home
+shot home
+
+open now_playing
+wait 400
+shot now_playing
+
+theme light
+set dsp.eq_enabled true
+set dsp.eq.name Harman
+wait 300
+shot now_playing_light
+theme contrast
+set dsp.rg_mode track
+wait 300
+shot now_playing_contrast
+theme dark
+set dsp.eq_enabled false
+set dsp.rg_mode off
+
+# ---- library ---------------------------------------------------------------------
+open artists
+shot artists
+rotate 9
+rotate 9
+shot artists_letter_overlay
+wait 1000
+
+# The album of the playing track, through the quick menu ("Go to album").
+open now_playing
+key select_long
+rotate 7
+key select
+wait 100
+expect library
+shot album
+
+folder /sdcard/Music/Pink Floyd/1973 - The Dark Side of the Moon
+shot folders
+
+open queue
+shot queue
+
+# ---- Bluetooth -----------------------------------------------------------------------
+mode bluetooth
+wait 200
+open bluetooth
+wait 200
+shot bluetooth
+mode wired
+wait 200
+
+# ---- settings ------------------------------------------------------------------------
+open settings
+shot settings
+open sound
+shot sound
+open signal_path
+wait 300
+shot signal_path
+
+open eq
+rotate 1
+key select
+rotate 5
+key select
+wait 200
+rotate -1
+shot eq
+set dsp.eq_enabled false
+
+# ---- overlays ------------------------------------------------------------------------
+open now_playing
+wait 200
+key vol_up
+key vol_up
+wait 100
+shot volume_overlay
+wait 2000
+
+# ---- English -------------------------------------------------------------------------
+lang en
+open home
+shot home_en
+lang ru

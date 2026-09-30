@@ -1,0 +1,9 @@
+# Name,    Type, SubType,  Offset,   Size
+# Pro board (ESP32-WROVER-E-N16R8) and Lite boards with 16 MB flash.
+nvs,       data, nvs,      0x9000,   24K
+otadata,   data, ota,      0xF000,   8K
+phy_init,  data, phy,      0x11000,  4K
+ota_0,     app,  ota_0,    0x20000,  4M
+ota_1,     app,  ota_1,    0x420000, 4M
+assets,    data, spiffs,   0x820000, 4M
+coredump,  data, coredump, 0xC20000, 64K

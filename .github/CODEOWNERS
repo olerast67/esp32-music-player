@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Every change needs a review from the maintainer.
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+*                       @olerast67
+
+# Licensing files: changes here change what the project may include.
+/LICENSE                @olerast67
+/LICENSES/              @olerast67
+/NOTICE                 @olerast67
+/REUSE.toml             @olerast67
+/THIRD_PARTY.md         @olerast67
+/tools/check_licenses.py @olerast67

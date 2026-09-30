@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Release on a version tag: git tag v0.1.0 && git push origin v0.1.0
+# Builds both boards (firmware.yml), attaches merged images, app images for OTA and card
+# updates, ELF files, web flasher manifests, a web flasher bundle and SHA256SUMS to a
+# GitHub release, then deploys the web flasher to GitHub Pages when PAGES_ENABLED is set
+# (see pages.yml).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: ./.github/workflows/firmware.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  release:
+    name: GitHub release
+    needs: firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*
+          path: dist
+          merge-multiple: true
+
+      - name: Web flasher bundle and checksums
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          site="dist/esp32-music-player-${version}-web-flasher"
+          python tools/release/make_release.py site --dist dist --out "$site" --zip
+          rm -rf "$site"
+          python tools/release/make_release.py checksums --dist dist
+          ls -l dist
+
+      - name: Release notes
+        run: |
+          python - <<'EOF'
+          import os, re
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          notes = ""
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              m = re.search(r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+              if m:
+                  notes = m.group(1).strip()
+          except OSError:
+              pass
+          if not notes:
+              notes = "See CHANGELOG.md."
+          owner, name = repo.split("/")
+          notes += f"""
+
+          ## Flashing
+
+          | File | What it is |
+          |---|---|
+          | `esp32-music-player-{version}-lite-full.bin` | Lite, whole flash image for address `0x0` |
+          | `esp32-music-player-{version}-pro-full.bin` | Pro rev A (draft board), whole flash image for address `0x0` |
+          | `esp32-music-player-{version}-<board>-app.bin` | app only: OTA upload in the web interface, or `/update/firmware.bin` on the card |
+          | `esp32-music-player-{version}-web-flasher.zip` | the browser flasher with these images; unpack, run `python -m http.server 8000`, open `http://localhost:8000` |
+          | `esp32-music-player-{version}-<board>.elf` | debug symbols for crash dumps |
+          | `SHA256SUMS.txt` | checksums |
+
+          From the browser (desktop Chrome or Edge): https://{owner}.github.io/{name}/ when GitHub Pages is enabled, or the web flasher zip above.
+
+          With esptool:
+
+          ```
+          esptool --chip esp32 --baud 921600 write-flash 0x0 esp32-music-player-{version}-lite-full.bin
+          ```
+
+          Step-by-step instructions: docs/guide/flashing.md
+          """
+          with open("notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          EOF
+          cat notes.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: esp32-music-player ${{ github.ref_name }}
+          body_path: notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.bin
+            dist/*.elf
+            dist/manifest-*.json
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+  pages:
+    name: Web flasher on GitHub Pages
+    needs: release
+    if: vars.PAGES_ENABLED == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      tag: ${{ github.ref_name }}

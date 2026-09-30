@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Ошибка / Bug report
+description: Плеер делает не то, что написано в документации / The player does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Сначала проверьте [решение проблем](https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/troubleshooting.md) и [открытые задачи](https://github.com/olerast67/esp32-music-player/issues). Вопросы по сборке и пайке задавайте через форму «Вопрос по железу».
+        Check [troubleshooting](https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/troubleshooting.md) and [open issues](https://github.com/olerast67/esp32-music-player/issues) first. Wiring questions go to the "Hardware question" form.
+        Уязвимости сюда не пишите / Do not report vulnerabilities here: [SECURITY.md](https://github.com/olerast67/esp32-music-player/blob/main/SECURITY.md).
+  - type: dropdown
+    id: board
+    attributes:
+      label: Сборка / Build
+      options:
+        - Lite (ESP32-DevKitC-VE + модули / modules)
+        - Pro rev A
+        - Другая плата на ESP32-WROVER-E / Another ESP32-WROVER-E board
+        - Симулятор на ПК / PC simulator
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия прошивки / Firmware version
+      description: "Настройки → О плеере → Версия, или релиз / Settings → About → Version, or the release tag"
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Режим выхода / Output mode
+      options:
+        - Провод / Wired
+        - Bluetooth
+        - Wi-Fi
+        - Не важно / Not related
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось / What happened
+      description: Что вы сделали, что ожидали увидеть и что получили / What you did, what you expected, what you got
+      placeholder: |
+        1. Включил плеер, открыл «Музыка → Альбомы»
+        2. Прокрутил колесо на 3 альбома вниз
+        3. Ожидал ..., получил ...
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Файлы, наушники, карта / Files, headphones, card
+      description: |
+        Формат и параметры файла (например, FLAC 24/96), модель наушников для Bluetooth, объём и производитель карты, число треков.
+        File format (e.g. FLAC 24/96), headphone model for Bluetooth, card size and brand, number of tracks.
+  - type: textarea
+    id: log
+    attributes:
+      label: Лог с последовательного порта / Serial log
+      description: |
+        `idf.py -p COM5 monitor` или любой терминал на 115200 бод. Лог после перезагрузки особенно полезен.
+        `idf.py -p /dev/ttyUSB0 monitor` or any terminal at 115200 baud. A log of a crash or reboot helps most.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверки / Checks
+      options:
+        - label: Я проверил последнюю версию прошивки / I tried the latest firmware release
+          required: false
+        - label: Карта отформатирована в FAT32 / The card is formatted as FAT32
+          required: false

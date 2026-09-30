@@ -1,0 +1,52 @@
+menu "Music player"
+
+    choice PLAYER_BOARD
+        prompt "Board"
+        default PLAYER_BOARD_LITE
+        help
+            Hardware the firmware is built for. Pin maps live in
+            components/platform/src/board_*.c.
+
+        config PLAYER_BOARD_LITE
+            bool "Lite: ESP32-DevKitC-VE + modules (PCM5102A, ST7789, EC11, PCF8574)"
+        config PLAYER_BOARD_PRO
+            bool "Pro rev A (draft): custom board + CS43131 audio board"
+    endchoice
+
+    config PLAYER_CPU_MAX_MHZ
+        int "Maximum CPU frequency for dynamic frequency scaling (MHz)"
+        default 160
+        range 80 240
+        help
+            160 MHz keeps the battery life estimate. 240 MHz makes the CPU stay at
+            240 MHz for the whole playback (about a third less battery life on wire).
+
+    config PLAYER_AUDIO_CHUNK_FRAMES
+        int "Frames decoded per audio loop iteration"
+        default 1024
+        range 256 4096
+
+    config PLAYER_READAHEAD_KB
+        int "Readahead buffer in PSRAM (KiB)"
+        default 1024
+        range 128 3072
+
+    config PLAYER_SD_DMA_CHUNK_KB
+        int "SD card DMA bounce buffer in internal RAM (KiB)"
+        default 16
+        range 4 32
+
+    config PLAYER_ENABLE_BLUETOOTH
+        bool "Bluetooth output (A2DP source)"
+        default y
+
+    config PLAYER_ENABLE_WIFI
+        bool "Wi-Fi mode: web interface, file upload, OTA"
+        default y
+
+    config PLAYER_FIRST_BOOT_EFUSE
+        bool "Pro: offer to burn the flash-voltage eFuse on first boot (SDMMC 4-bit)"
+        default y
+        depends on PLAYER_BOARD_PRO
+
+endmenu

@@ -1,0 +1,14 @@
+{
+  "name": "esp32-music-player Pro rev A (16 MB flash, draft)",
+  "version": "0.0.0-dev",
+  "new_install_prompt_erase": true,
+  "new_install_improv_wait_time": 0,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        { "path": "firmware/esp32-music-player-0.0.0-dev-pro-full.bin", "offset": 0 }
+      ]
+    }
+  ]
+}

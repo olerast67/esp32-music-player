@@ -1,0 +1,37 @@
+# Builds
+build/
+build-*/
+host/build*/
+firmware/build*/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock.bak
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# Host simulator output
+host/out/
+
+# Tools
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# Editors
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Local agent settings
+.claude/settings.local.json
