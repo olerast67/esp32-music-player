@@ -22,7 +22,7 @@ idf.py -B "C:/builds/emp/lite" "-DSDKCONFIG=C:/builds/emp/lite/sdkconfig" "-DSDK
 idf.py -B "C:/builds/emp/pro" "-DSDKCONFIG=C:/builds/emp/pro/sdkconfig" "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.pro"  build
 ```
 
-In PowerShell keep every argument that contains `C:` in quotes, otherwise it is parsed as a PowerShell parameter. Build directories live on drive C (drive D is nearly full).
+In PowerShell keep every argument that contains `C:` in quotes, otherwise it is parsed as a PowerShell parameter. The repository lives in `C:\projects\esp32-music-player`, build directories in `C:/builds/emp`.
 
 Compile one component only: `cmake --build C:/builds/emp/lite --target __idf_<component>` (e.g. `__idf_audio_out`).
 
