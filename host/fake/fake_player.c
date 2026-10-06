@@ -350,7 +350,7 @@ void player_get_status(player_t *p, player_status_t *out) {
         core_strlcpy(out->album, a->title, sizeof out->album);
         out->year = a->year;
         out->track_no = t->track_no;
-        out->track_id = fake_track_by_path(t->path);
+        out->track_id = it->track_id;  // like the engine: a path entry keeps LIB_ID_NONE
         out->cover_offset = a->has_cover ? 4096u : 0u;
         out->cover_size = a->has_cover ? 65536u : 0u;
         out->codec = a->codec;

@@ -7,9 +7,10 @@
 // Rules applied here because they need the UI or its events:
 //   - headphones pulled out in wired mode -> pause;
 //   - the player's state changes -> save its state (pause/stop) via the service task;
-//   - auto power-off after settings.auto_off_min without playback or key presses (not while
-//     the card is with the USB reader, a client is on our access point, or the web
-//     interface was used in the last 2 minutes: station mode has no client count);
+//   - auto power-off after settings.auto_off_min without playback or key presses the UI
+//     took (keys blocked by HOLD do not count), not while the card is with the USB reader,
+//     a client is on our access point, or the web interface was used in the last 2 minutes
+//     (station mode has no client count);
 //   - battery below 3 % or 3.40 V (three readings) -> low battery screen, save, power off
 //     (the UI itself warns at 10 %).
 // Without a display the task still runs these rules and maps the keys to the player.
@@ -236,14 +237,17 @@ static void headless_input(const ui_input_t *in) {
     audio_task_kick();
 }
 
+// A key counts as use for the auto power-off only when the UI took it: keys blocked by HOLD
+// (a player in a pocket) must not keep it on. Before the UI is up every key counts.
 static void handle_input(const ui_input_t *in) {
-    app_autooff_activity(&T.autooff, app_now_ms());
+    bool used = true;
     if (T.ui_ready) {
-        ui_input(in);
+        used = ui_input(in);
         audio_task_kick();  // the UI may have queued a player command
     } else {
         headless_input(in);
     }
+    if (used) app_autooff_activity(&T.autooff, app_now_ms());
 }
 
 // ------------------------------------------------------------------ loop ----

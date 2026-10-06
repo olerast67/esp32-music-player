@@ -55,6 +55,8 @@ static const char *TAG = APP_TAG;
 #define SESSION_GRACE_MS 1000u
 #define UI_SYNC_WAIT_MS 5000u
 #define SINK_RELEASE_WAIT_MS 2000u
+#define SCAN_STOP_WAIT_MS 15000u
+#define COVER_STOP_WAIT_MS 5000u
 
 volatile bool g_app_playing;
 
@@ -72,7 +74,10 @@ static EXT_RAM_BSS_ATTR struct {
     SemaphoreHandle_t save_lock;  // one settings_save() at a time
     volatile bool set_dirty;
     volatile uint32_t set_due_ms;
-    bool set_loaded_once;      // a card's settings were read in this power cycle
+    volatile app_set_source_t set_src;  // where G.set comes from (app_logic.h)
+    settings_t set_base;       // G.set when the file turned out unreadable (merge base)
+    uint32_t set_retry_ms;     // next load attempt while set_src is APP_SET_UNREAD
+    uint32_t set_retries;
 
     // session
     SemaphoreHandle_t session_lock;
@@ -90,9 +95,11 @@ static EXT_RAM_BSS_ATTR struct {
     int hp_last;
     uint32_t next_hp_ms, next_telemetry_ms;
     volatile bool shutting_down;
-} G;  // ~4 KiB of settings copies and scratch: PSRAM (zeroed at start-up)
+} G;  // ~6 KiB of settings copies and scratch: PSRAM (zeroed at start-up)
 
 uint32_t app_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+static bool time_reached(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
 
 const char *app_tr(const char *ru, const char *en) { return G.set.lang == LANG_EN ? en : ru; }
 
@@ -237,9 +244,14 @@ static void apply_all_settings(void) {
     xSemaphoreGive(G.set_lock);
 }
 
-// Write the settings file (service task, or the task that powers off).
+// Write the settings file (service task, or the task that powers off). Never while the file
+// on the card exists but was not read yet: it may hold settings RAM does not know.
 void app_settings_save_now(void) {
     if (!G.set_dirty || !storage_available()) return;
+    if (!app_settings_may_save(G.set_src)) {
+        G.set_due_ms = app_now_ms() + SETTINGS_RETRY_MS;  // saved once a load succeeded
+        return;
+    }
     xSemaphoreTake(G.save_lock, portMAX_DELAY);
     xSemaphoreTake(G.set_lock, portMAX_DELAY);
     G.save_copy = G.set;
@@ -256,31 +268,82 @@ void app_settings_save_now(void) {
     }
 }
 
+// Read the settings file and act on app_settings_load_action(): take the file (with the
+// edits made while it was unreadable), write RAM to a card without a file, or keep RAM and
+// try again later without ever saving over the file. Service task.
+static app_set_action_t settings_load_now(void) {
+    uint32_t now = app_now_ms();
+    settings_t *tmp = heap_caps_malloc(sizeof *tmp, MALLOC_CAP_8BIT);
+    int rc = tmp ? settings_load(tmp, APP_SETTINGS_PATH) : CORE_ENOMEM;
+    app_set_action_t act = app_settings_load_action(G.set_src, rc);
+    if (!tmp && act == APP_SET_TAKE_PARTIAL) act = APP_SET_KEEP_RAM;
+    if (tmp && app_efuse_pending()) tmp->first_boot_done = false;  // only the eFuse screen may set it
+    uint32_t edits = 0;
+    xSemaphoreTake(G.set_lock, portMAX_DELAY);
+    switch (act) {
+    case APP_SET_TAKE_FILE:
+        if (G.set_src == APP_SET_UNREAD) edits = app_settings_merge_edits(tmp, &G.set_base, &G.set);
+        G.set = *tmp;
+        G.set_dirty = edits > 0;
+        G.set_due_ms = now + SETTINGS_SAVE_DELAY_MS;
+        break;
+    case APP_SET_WRITE_RAM:
+        G.set_dirty = true;
+        G.set_due_ms = now;
+        break;
+    case APP_SET_TAKE_PARTIAL:
+        G.set = *tmp;
+        // fall through
+    case APP_SET_KEEP_RAM:
+        if (G.set_src != APP_SET_UNREAD) {
+            G.set_base = G.set;
+            G.set_retries = 0;
+        }
+        G.set_retry_ms = now + app_settings_retry_delay_ms(G.set_retries);
+        if (G.set_retries < 32) G.set_retries++;
+        break;
+    }
+    G.set_src = app_settings_source_after(act);
+    xSemaphoreGive(G.set_lock);
+    heap_caps_free(tmp);
+    switch (act) {
+    case APP_SET_TAKE_FILE:
+        if (edits) {
+            ESP_LOGI(TAG, "settings loaded, %u change(s) made while the file was unreadable kept", (unsigned)edits);
+        } else {
+            ESP_LOGI(TAG, "settings loaded");
+        }
+        break;
+    case APP_SET_WRITE_RAM:
+        ESP_LOGI(TAG, "no settings file (%s): writing the current settings", core_err_name(rc));
+        app_settings_save_now();
+        break;
+    case APP_SET_TAKE_PARTIAL:
+    case APP_SET_KEEP_RAM:
+        ESP_LOGW(TAG, "settings file unreadable (%s): %s, not saved until it is read, next try in %u s",
+                 core_err_name(rc), act == APP_SET_TAKE_PARTIAL ? "using what was read" : "keeping the settings in RAM",
+                 (unsigned)((G.set_retry_ms - now) / 1000));
+        break;
+    }
+    return act;
+}
+
 // On mount: the card's file, except when this power cycle already had the settings of a
 // card and changed them since (card back from the USB reader: the changes are newer).
 static void settings_on_mount(void) {
-    if (G.set_loaded_once && G.set_dirty) {
+    if (G.set_src == APP_SET_SYNCED && G.set_dirty) {
         app_settings_save_now();
         return;
     }
-    G.set_loaded_once = true;
-    settings_t *tmp = heap_caps_malloc(sizeof *tmp, MALLOC_CAP_8BIT);
-    if (!tmp) return;
-    int rc = settings_load(tmp, APP_SETTINGS_PATH);
-    if (rc == CORE_OK) {
-        if (app_efuse_pending()) tmp->first_boot_done = false;  // only the eFuse screen may set it
-        xSemaphoreTake(G.set_lock, portMAX_DELAY);
-        G.set = *tmp;
-        G.set_dirty = false;
-        xSemaphoreGive(G.set_lock);
-        ESP_LOGI(TAG, "settings loaded");
-    } else {
-        ESP_LOGI(TAG, "no settings file (%s): writing defaults", core_err_name(rc));
-        G.set_dirty = true;
-        app_settings_save_now();
-    }
-    heap_caps_free(tmp);
+    settings_load_now();
     apply_all_settings();
+}
+
+// Service task: the file was unreadable at the mount; try again (card errors pass, a file
+// handle frees up).
+static void settings_retry(uint32_t now) {
+    if (G.set_src != APP_SET_UNREAD || !storage_available() || !time_reached(now, G.set_retry_ms)) return;
+    if (settings_load_now() == APP_SET_TAKE_FILE) apply_all_settings();
 }
 
 // ------------------------------------------------------------------ player state ----
@@ -311,7 +374,8 @@ static void save_state_now(void) {
 // ------------------------------------------------------------------ session ----
 
 static void make_dirs(void) {
-    static const char *const dirs[] = {APP_STATE_DIR, APP_STATE_DIR "/playlists", APP_STATE_DIR "/eq", APP_DB_DIR};
+    static const char *const dirs[] = {APP_STATE_DIR, APP_STATE_DIR "/playlists", APP_STATE_DIR "/eq", APP_DB_DIR,
+                                       APP_COVER_DIR};
     for (size_t i = 0; i < CORE_ARRAY_SIZE(dirs); i++) {
         if (mkdir(dirs[i], 0775) != 0 && errno != EEXIST) ESP_LOGW(TAG, "mkdir %s: errno %d", dirs[i], errno);
     }
@@ -328,6 +392,7 @@ void app_on_storage_attached(void) {
     xSemaphoreTakeRecursive(G.session_lock, portMAX_DELAY);
     make_dirs();
     settings_on_mount();
+    cover_resume();  // before the player is published: the UI may ask for its cover at once
 
     const library_config_t lc = {
         .music_root = APP_MOUNT,
@@ -407,7 +472,9 @@ void app_on_storage_detach(bool card_present) {
     G.player = NULL;
     G.library = NULL;
     g_app_playing = false;
-    scan_cancel_and_wait(15000);
+    // The scan and the cover task read the card on their own: both stop before the unmount.
+    bool scan_quiet = scan_cancel_and_wait(SCAN_STOP_WAIT_MS);
+    cover_cancel_and_wait(COVER_STOP_WAIT_MS);
     if (p) {
         player_cmd_set_sink(p, NULL);
         audio_task_kick();
@@ -425,7 +492,15 @@ void app_on_storage_detach(bool card_present) {
     if (!ui_task_sync(UI_SYNC_WAIT_MS)) ESP_LOGW(TAG, "UI task busy for %u ms at the session teardown", UI_SYNC_WAIT_MS);
     vTaskDelay(pdMS_TO_TICKS(SESSION_GRACE_MS));
     if (p) player_destroy(p);
-    if (lib) library_close(lib);
+    if (lib) {
+        // Never closed under a running scan: a scan that did not stop takes the library over
+        // and closes it when it returns (storage.c mounts no card until then).
+        if (!scan_quiet && scan_adopt_library(lib)) {
+            ESP_LOGE(TAG, "the scan still uses the library: the scan task closes it when it stops");
+        } else {
+            library_close(lib);
+        }
+    }
     G.own_player = NULL;
     G.own_library = NULL;
     xSemaphoreGiveRecursive(G.session_lock);
@@ -453,6 +528,7 @@ static void shutdown_common(void) {
         xSemaphoreGiveRecursive(G.session_lock);
     }
     scan_cancel_and_wait(3000);
+    cover_cancel_and_wait(2000);
     app_settings_save_now();
     mode_shutdown();
 }
@@ -487,8 +563,6 @@ void app_reboot(void) {
 
 // ------------------------------------------------------------------ service task ----
 
-static bool time_reached(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
-
 static void telemetry(uint32_t now) {
     if (!time_reached(now, G.next_telemetry_ms)) return;
     G.next_telemetry_ms = now + TELEMETRY_MS;
@@ -516,14 +590,14 @@ static void telemetry(uint32_t now) {
              (unsigned)rs.read_errors, (unsigned)rs.timeouts, (unsigned)underruns, (unsigned)bs.underruns);
     // Unused stack of the app tasks (bytes, lowest since boot): the bench check for the stack
     // sizes in app_priv.h. -1 = no such task.
-    static const char *const names[] = {"audio", "ui", "svc", "reader", "input", "scan"};
+    static const char *const names[] = {"audio", "ui", "svc", "reader", "input", "scan", "cover"};
     int left[CORE_ARRAY_SIZE(names)];
     for (size_t i = 0; i < CORE_ARRAY_SIZE(names); i++) {
         TaskHandle_t t = xTaskGetHandle(names[i]);
         left[i] = t ? (int)uxTaskGetStackHighWaterMark(t) : -1;
     }
-    ESP_LOGI(TAG, "stack free: audio %d, ui %d, svc %d, reader %d, input %d, scan %d", left[0], left[1], left[2],
-             left[3], left[4], left[5]);
+    ESP_LOGI(TAG, "stack free: audio %d, ui %d, svc %d, reader %d, input %d, scan %d, cover %d", left[0], left[1],
+             left[2], left[3], left[4], left[5], left[6]);
 }
 
 static void headphones_poll(uint32_t now) {
@@ -547,6 +621,7 @@ static void svc_task(void *arg) {
         board_io_service(now);
         board_io_efuse_service();
         now = app_now_ms();
+        settings_retry(now);
         if (G.set_dirty && time_reached(now, G.set_due_ms)) app_settings_save_now();
         if (G.state_req && time_reached(now, G.state_req_ms + STATE_SAVE_DELAY_MS)) {
             G.state_req = false;
@@ -626,6 +701,7 @@ void platform_app_start(void) {
     storage_init(G.board, board_io_sd_4bit_allowed());
     if (!audio_task_start()) ESP_LOGE(TAG, "no audio task");
     if (!scan_init()) ESP_LOGE(TAG, "no scan task");
+    if (!cover_init()) ESP_LOGE(TAG, "no cover task");
     mode_request(G.set.mode);
 
     // The first card mount, the session and the output mode start on the service task.

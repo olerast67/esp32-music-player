@@ -28,6 +28,7 @@
 #include "diskio_sdmmc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 #include "sdmmc_cmd.h"
 
@@ -39,12 +40,14 @@ static const char *TAG = "storage";
 #define ST_INFO_MS 30000u
 #define ST_INFO_AFTER_WRITE_MS 3000u
 #define ST_ALLOC_UNIT (32u * 1024u)
-// Files open at the same time: the library keeps 3 db files open, a scan 2 writers and a tag
-// read, the readahead 2 tracks (current and gapless next), plus state and settings saves,
-// cover art, CUE sheet, scrobble log, Bluetooth device list and web transfers. Each slot is
-// a FIL with its 4 KiB sector buffer, in PSRAM (CONFIG_FATFS_ALLOC_PREFER_EXTRAM): ~4.2 KiB.
+// Files open at the same time: the library keeps 3 db files open and a scan up to 3 more (2
+// writers and a tag read), the readahead 2 tracks (current and gapless next), the cover task
+// 1 (a JPEG or a cache file), plus state, settings and playlist saves, CUE sheet, scrobble
+// log, Bluetooth device list and web transfers: 12 is the busy case, 20 leaves room. Each
+// slot is a FIL with its 4 KiB sector buffer, in PSRAM (CONFIG_FATFS_ALLOC_PREFER_EXTRAM).
 #define ST_MAX_FILES 20
 #define ST_FORMAT_WAIT_MS (15u * 60u * 1000u)
+#define ST_LIBRARY_CLOSE_WAIT_MS 30000u
 
 static struct {
     const board_config_t *b;
@@ -65,6 +68,7 @@ static struct {
     portMUX_TYPE mux;
     storage_status_t cache;
     volatile bool powered_down;  // storage_power_down(): no more mounts until the reset
+    bool close_wait_logged;
 } S = {.mux = portMUX_INITIALIZER_UNLOCKED};
 
 static bool time_reached(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
@@ -279,12 +283,20 @@ static bool card_still_there(void) {
     return !(e == ENODEV || e == EIO || e == ENXIO || e == EBADF);
 }
 
+// A scan that did not stop at the session teardown closes its library when it returns
+// (scan_adopt_library): wait for that before the file system changes under it.
+static void wait_library_closed(uint32_t timeout_ms) {
+    for (uint32_t t = 0; scan_close_pending() && t < timeout_ms; t += 100) vTaskDelay(pdMS_TO_TICKS(100));
+    if (scan_close_pending()) ESP_LOGE(TAG, "the scan of the old session still holds its library");
+}
+
 static int do_format(void) {
     uint32_t now = app_now_ms();
     ESP_LOGW(TAG, "formatting the card (FAT32, 32 KiB clusters)");
     esp_err_t err;
     if (S.state == STORAGE_MOUNTED && S.card) {
         app_on_storage_detach(true);  // saves the state, then aborts the readahead streams
+        wait_library_closed(ST_LIBRARY_CLOSE_WAIT_MS);
         esp_vfs_fat_mount_config_t mc = mount_config(false);
         err = esp_vfs_fat_sdcard_format_cfg(APP_MOUNT, S.card, &mc);
         uint64_t total = 0, free_b = 0;
@@ -344,6 +356,14 @@ void storage_service(uint32_t now) {
     switch (S.state) {
     case STORAGE_ABSENT:
     case STORAGE_FAILED:
+        if (scan_close_pending()) {
+            // The scan of the old session still holds its library and closes it when it
+            // stops: its file handles must not meet the files of a new mount.
+            if (!S.close_wait_logged) ESP_LOGW(TAG, "no mount until the old library is closed");
+            S.close_wait_logged = true;
+            break;
+        }
+        S.close_wait_logged = false;
         if (!S.first_done || time_reached(now, S.next_try_ms)) {
             try_mount(now);
             if (!S.first_done) {

@@ -34,6 +34,7 @@ typedef enum {
     EV_WIFI_STATE,          // a = wifi_state_t (ui_model.h), text = address
     EV_USB,                 // a = 1 host connected (USB card reader mode on Pro)
     EV_TOAST,               // text = short message for the user
+    EV_COVER_READY,         // a = 1 decoded, 0 no usable image; text = track file name (ui_model.h load_cover)
 } core_event_type_t;
 
 typedef struct {

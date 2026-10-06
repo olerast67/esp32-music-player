@@ -33,16 +33,36 @@ typedef struct {
     uint32_t shown_flags;
     bool seek_mode;
     bool has_track;
-    bool cover_pending;  // the placeholder is shown, the picture is decoded on the next tick
 } np_st_t;
 
 // ---------------------------------------------------------------------------
 // Cover cache (one image, kept across visits)
 // ---------------------------------------------------------------------------
+// load_cover never blocks (ui_model.h): it returns the picture when the platform has
+// already decoded it, else it queues a decode in the background and the platform posts
+// EV_COVER_READY when that is over. The placeholder is shown meanwhile.
+//
+//   NONE --request--> WAIT --EV_COVER_READY a=1, load_cover true--> OK
+//                       \---EV_COVER_READY a=0----------------------> NO (placeholder)
+//
+// A new album starts at NONE; WAIT and NO ask once more when Now Playing opens.
+//
+// The cache holds one album. Every load_cover call for it counts, and after
+// COVER_CALLS_MAX the album keeps its placeholder, so a platform that keeps answering
+// "ready" without an image can never make the UI ask in a loop.
+#define COVER_CALLS_MAX 4
+
+typedef enum { COVER_NONE = 0, COVER_WAIT, COVER_OK, COVER_NO } cover_state_t;
+
 static uint16_t *s_cover_px;
 static lv_image_dsc_t s_cover_dsc;
 static char s_cover_key[CORE_PATH_MAX + 24];
-static bool s_cover_ok;
+static cover_state_t s_cover_state;
+static uint8_t s_cover_calls;  // load_cover calls for s_cover_key
+// The track the pending request is for: a track of the album in s_cover_key.
+static char s_cover_path[CORE_PATH_MAX];
+static uint64_t s_cover_offset;
+static uint32_t s_cover_size;
 
 // Tracks of one album share the picture: the folder (cover.jpg) and the size of the
 // embedded image identify it, so an album is decoded once instead of at every track.
@@ -52,37 +72,88 @@ static void cover_key(const player_status_t *ps, char *key, size_t n) {
     snprintf(key, n, "%s#%lu", dir, ps->cover_offset ? (unsigned long)ps->cover_size : 0ul);
 }
 
-static bool cover_cached(const player_status_t *ps) {
-    char key[sizeof s_cover_key];
-    cover_key(ps, key, sizeof key);
-    return strcmp(key, s_cover_key) == 0;
+// Asks the platform for the picture of the pending request. Non-blocking.
+static bool cover_fetch(void) {
+    const ui_model_t *m = ui_model();
+    if (!m->load_cover || !s_cover_px || s_cover_calls >= COVER_CALLS_MAX) {
+        s_cover_state = COVER_NO;
+        return false;
+    }
+    s_cover_calls++;
+    if (!m->load_cover(s_cover_path, s_cover_offset, s_cover_size, s_cover_px, COVER)) {
+        s_cover_state = COVER_WAIT;  // decoding in the background: EV_COVER_READY follows
+        return false;
+    }
+    s_cover_state = COVER_OK;
+    memset(&s_cover_dsc, 0, sizeof s_cover_dsc);
+    s_cover_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_cover_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_cover_dsc.header.w = COVER;
+    s_cover_dsc.header.h = COVER;
+    s_cover_dsc.header.stride = COVER * 2;
+    s_cover_dsc.data_size = COVER * COVER * 2;
+    s_cover_dsc.data = (const uint8_t *)s_cover_px;
+    return true;
 }
 
-// May take long (a large JPEG from the card): called only for a lit screen.
-static bool cover_load(const player_status_t *ps) {
+// True when the picture of ps's album is in s_cover_px. With request = false (dark
+// screen) it only looks: nothing is queued for a screen nobody sees.
+static bool cover_lookup(const player_status_t *ps, bool request) {
     char key[sizeof s_cover_key];
     cover_key(ps, key, sizeof key);
-    if (strcmp(key, s_cover_key) == 0) return s_cover_ok;
+    if (s_cover_state != COVER_NONE && strcmp(key, s_cover_key) == 0) return s_cover_state == COVER_OK;
+    if (!request) return false;
     core_strlcpy(s_cover_key, key, sizeof s_cover_key);
-    s_cover_ok = false;
-    const ui_model_t *m = ui_model();
-    if (!m->load_cover || !ps->path[0]) return false;
+    s_cover_state = COVER_NO;
+    s_cover_calls = 0;
+    if (!ui_model()->load_cover || !ps->path[0]) return false;
     if (!s_cover_px) {
         s_cover_px = core_malloc((size_t)COVER * COVER * sizeof(uint16_t));
         if (!s_cover_px) return false;
     }
-    s_cover_ok = m->load_cover(ps->path, ps->cover_offset, ps->cover_size, s_cover_px, COVER);
-    if (s_cover_ok) {
-        memset(&s_cover_dsc, 0, sizeof s_cover_dsc);
-        s_cover_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_cover_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-        s_cover_dsc.header.w = COVER;
-        s_cover_dsc.header.h = COVER;
-        s_cover_dsc.header.stride = COVER * 2;
-        s_cover_dsc.data_size = COVER * COVER * 2;
-        s_cover_dsc.data = (const uint8_t *)s_cover_px;
+    core_strlcpy(s_cover_path, ps->path, sizeof s_cover_path);
+    s_cover_offset = ps->cover_offset;
+    s_cover_size = ps->cover_size;
+    return cover_fetch();
+}
+
+// The event names the track by its file name, cut to the size of the event text (maybe
+// at a character boundary, so up to 3 bytes shorter).
+static bool cover_event_matches(const char *text, const char *path) {
+    const char *base = core_path_basename(path);
+    size_t n = strlen(text);
+    if (n == 0) return false;
+    if (strcmp(text, base) == 0) return true;
+    return n + 4 >= sizeof(((core_event_t *)0)->text) && strncmp(text, base, n) == 0;
+}
+
+// EV_COVER_READY, from ui_on_event for every screen state: the request may finish while
+// Now Playing is covered by another screen or the display is dark. Copying a decoded
+// picture costs no card access, so it is taken at once and shown when the screen is.
+void ui_cover_ready(const core_event_t *ev) {
+    // Another track's decode (a request this cache already replaced) changes nothing. Two
+    // albums can share a file name ("01.flac"): such an event makes one extra call at most.
+    if (!ev || s_cover_state != COVER_WAIT || !cover_event_matches(ev->text, s_cover_path)) return;
+    if (!ev->a) {
+        s_cover_state = COVER_NO;  // no usable picture: keep the placeholder, ask no more
+        return;
     }
-    return s_cover_ok;
+    cover_fetch();
+}
+
+void ui_cover_reset(void) {
+    s_cover_state = COVER_NONE;
+    s_cover_key[0] = '\0';
+}
+
+// Opening Now Playing asks once more for a picture still on its way (its EV_COVER_READY may
+// have been lost in a full event queue) or one that came back without a picture: the platform
+// answers a = 0 for a card error or a memory shortage too and tries again when asked again.
+// A known "no picture" costs the platform a look into its RAM cache. COVER_CALLS_MAX bounds it.
+static void cover_repoll(const player_status_t *ps) {
+    char key[sizeof s_cover_key];
+    cover_key(ps, key, sizeof key);
+    if ((s_cover_state == COVER_WAIT || s_cover_state == COVER_NO) && strcmp(key, s_cover_key) == 0) cover_fetch();
 }
 
 // ---------------------------------------------------------------------------
@@ -225,12 +296,11 @@ static void layout_texts(np_st_t *st, const player_status_t *ps) {
     lv_obj_set_pos(st->pos, COL_X, COVER_Y + COVER - lv_font_get_line_height(UI_FONT_SMALL) + 3);
 }
 
-// decode = false: a picture that is not cached yet is left for np_tick, so a track change
-// (several NEXT presses, an album boundary) never waits for a JPEG decoder.
-static void update_cover(np_st_t *st, const player_status_t *ps, bool decode) {
+// The picture when it is ready, else the placeholder. Never waits for a decoder: a picture
+// that is not ready yet arrives with EV_COVER_READY (np_event).
+static void update_cover(np_st_t *st, const player_status_t *ps) {
     const ui_theme_colors_t *t = theme();
-    st->cover_pending = !decode && !cover_cached(ps);
-    bool ok = !st->cover_pending && cover_load(ps);
+    bool ok = cover_lookup(ps, ui_screen_is_on());
     if (ok) {
         lv_image_set_src(st->cover_img, &s_cover_dsc);
         lv_obj_invalidate(st->cover_img);
@@ -361,7 +431,7 @@ static void np_update(np_st_t *st, bool force) {
         st->track_sig = sig;
         st->track_sig_valid = true;
         layout_texts(st, ps);
-        update_cover(st, ps, false);
+        update_cover(st, ps);
         force = true;
     }
     update_progress(st, ps, force);
@@ -372,6 +442,16 @@ static void np_update(np_st_t *st, bool force) {
 // Quick menu
 // ---------------------------------------------------------------------------
 enum { QM_BRIGHT = 1, QM_SHUFFLE, QM_REPEAT, QM_EQ, QM_SLEEP, QM_PLAYLIST, QM_ARTIST, QM_ALBUM, QM_PATH };
+
+// Library id of the playing track. Folders and playlists queue plain paths (a long playlist
+// is not looked up entry by entry), so such a track is found by its path here, once, when
+// the user opens the menu or picks an entry of it.
+static lib_id_t quick_track_id(const player_status_t *ps) {
+    library_t *lib = ui_library();
+    if (!lib || !ps->queue_length) return LIB_ID_NONE;
+    if (ps->track_id != LIB_ID_NONE) return ps->track_id;
+    return ps->path[0] ? library_find_path(lib, ps->path) : LIB_ID_NONE;
+}
 
 static const char *repeat_text(repeat_mode_t r) {
     return tr(r == REPEAT_ALL ? TR_REPEAT_ALL : r == REPEAT_ONE ? TR_REPEAT_ONE : TR_REPEAT_OFF);
@@ -422,8 +502,9 @@ static void quick_cb(void *user, int id, ui_sheet_item_t *item) {
     case QM_ARTIST:
     case QM_ALBUM: {
         library_t *lib = ui_library();
+        lib_id_t track = quick_track_id(ps);
         lib_track_t *t = core_malloc(sizeof *t);
-        if (lib && t && ps->track_id != LIB_ID_NONE && library_get_track(lib, ps->track_id, t) == CORE_OK) {
+        if (lib && t && track != LIB_ID_NONE && library_get_track(lib, track, t) == CORE_OK) {
             if (id == QM_ARTIST)
                 ui_open_library(LIB_VIEW_ARTIST_ALBUMS, t->artist_id,
                                 t->tags.album_artist[0] ? t->tags.album_artist
@@ -431,7 +512,7 @@ static void quick_cb(void *user, int id, ui_sheet_item_t *item) {
                                 t->album_id);
             else
                 ui_open_library(LIB_VIEW_ALBUM_TRACKS, t->album_id,
-                                t->tags.album[0] ? t->tags.album : tr(TR_UNKNOWN_ALBUM), ps->track_id);
+                                t->tags.album[0] ? t->tags.album : tr(TR_UNKNOWN_ALBUM), track);
         }
         core_free(t);
         break;
@@ -477,7 +558,7 @@ static void open_quick_menu(void) {
         core_strlcpy(it[n - 1].value, tr(TR_OFF), sizeof it[n - 1].value);
     if (ps->queue_length) {
         ITEM(ICON_PLUS, TR_ADD_TO_PLAYLIST, QM_PLAYLIST);
-        if (ps->track_id != LIB_ID_NONE && ui_library()) {
+        if (quick_track_id(ps) != LIB_ID_NONE) {
             ITEM(ICON_USER, TR_GO_TO_ARTIST, QM_ARTIST);
             ITEM(ICON_DISC, TR_GO_TO_ALBUM, QM_ALBUM);
         }
@@ -506,8 +587,8 @@ static void np_build(ui_screen_t *s, lv_obj_t *root) {
     st->empty = NULL;
     np_build_track(st, root);
     update_mode_colors(st);
+    if (ui_screen_is_on()) cover_repoll(ps);
     np_update(st, true);
-    if (st->cover_pending) update_cover(st, ps, true);  // opened by the user: show it at once
 }
 
 static void np_unbuild(ui_screen_t *s) {
@@ -564,6 +645,9 @@ static void np_event(ui_screen_t *s, const core_event_t *ev) {
     case EV_SLEEP_TIMER:
         np_update(st, false);
         break;
+    case EV_COVER_READY:  // the cache took it already (ui_cover_ready)
+        update_cover(st, ps);
+        break;
     default:
         break;
     }
@@ -578,7 +662,6 @@ static void np_tick(ui_screen_t *s, uint32_t now) {
         return;
     }
     np_update(st, false);
-    if (st->cover_pending) update_cover(st, ps, true);
 }
 
 const ui_screen_ops_t scr_now_ops = {

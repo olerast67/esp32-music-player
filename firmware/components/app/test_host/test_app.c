@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host tests for the portable parts of the app component: version tags and image header
-// checks, DSP configuration, power policies, scan pacing, path checks, UTF-8 truncation,
-// readahead chunk alignment and ring buffer (against a reference model), album-art scaler
-// (against a direct box-filter reference).
+// checks, DSP configuration, the settings file policy, power policies, scan pacing, path
+// checks, UTF-8 truncation, readahead chunk alignment and ring buffer (against a reference
+// model), album art: the scaler (against a direct box-filter reference), the choice of the
+// TJpgDec scale, decoding of every JPEG layout in data/covers (against the pattern the
+// pictures were generated from, gen_cover_jpegs.py), refused and corrupt files, and the RAM
+// and card caches.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,8 +14,11 @@
 
 #include "app_logic.h"
 #include "core/settings.h"
+#include "cover_cache.h"
+#include "cover_decode.h"
 #include "cover_scale.h"
 #include "ra_ring.h"
+#include "tjpgd.h"
 #include "test.h"
 
 // ------------------------------------------------------------------ helpers ----
@@ -262,6 +268,110 @@ TEST(scan_pacing) {
     CHECK(app_scan_should_wait(true, 499));
     CHECK(!app_scan_should_wait(true, 500));
     CHECK(!app_scan_should_wait(true, 1000));
+
+    app_scan_pace_t p = {.last_sleep_ms = 1000};
+    // Buffer low while playing: wait in slices, up to the limit, not after cancel.
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 100, false, 0, 1001), APP_SCAN_WAIT_SLICE_MS);
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 100, false, APP_SCAN_WAIT_MAX_MS - 1, 1001), APP_SCAN_WAIT_SLICE_MS);
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 100, false, APP_SCAN_WAIT_MAX_MS, 99999), 0);  // slept already
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 100, true, 0, 1001), 0);   // cancelled, slept 1 ms ago
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 100, true, 0, 1005), 1);   // cancelled: still yields
+    // Nothing plays: a tick every APP_SCAN_YIELD_MS, none in between, none right after a wait.
+    CHECK_EQ_INT(app_scan_pace_step(&p, false, 0, false, 0, 1004), 0);
+    CHECK_EQ_INT(app_scan_pace_step(&p, false, 0, false, 0, 1005), 1);
+    CHECK_EQ_INT(app_scan_pace_step(&p, true, 900, false, 0, 1005), 1);
+    CHECK_EQ_INT(app_scan_pace_step(&p, false, 0, false, 1, 1005), 0);
+    p.last_sleep_ms = 0xFFFFFFF0u;  // clock wrap
+    CHECK_EQ_INT(app_scan_pace_step(&p, false, 0, false, 0, 2), 1);
+    CHECK_EQ_INT(app_scan_pace_step(&p, false, 0, false, 0, 0xFFFFFFF2u), 0);
+
+    // A CPU-bound index build calling the throttle every ~1..5 ms (the library's PACE_MS):
+    // the longest stretch without a sleep stays at APP_SCAN_YIELD_MS plus one call interval.
+    p.last_sleep_ms = 0;
+    uint32_t now = 0, last_sleep = 0, worst = 0, sleeps = 0;
+    for (int i = 0; i < 20000; i++) {
+        now += 1 + rnd() % 5;  // work between two throttle calls
+        uint32_t waited = 0;
+        for (;;) {
+            uint32_t ms = app_scan_pace_step(&p, false, 1000, false, waited, now);
+            if (!ms) break;
+            if (now - last_sleep > worst) worst = now - last_sleep;
+            now += ms;
+            p.last_sleep_ms = last_sleep = now;
+            waited += ms;
+            sleeps++;
+        }
+    }
+    CHECK(worst <= APP_SCAN_YIELD_MS + 5);
+    CHECK(sleeps > 20000 / 5);
+    // While the buffer is low the throttle keeps sleeping and gives up after the limit.
+    p.last_sleep_ms = now;
+    uint32_t waited = 0, calls = 0;
+    for (uint32_t ms; (ms = app_scan_pace_step(&p, true, 10, false, waited, now)) != 0; calls++) {
+        now += ms;
+        p.last_sleep_ms = now;
+        waited += ms;
+    }
+    CHECK_EQ_INT(waited, APP_SCAN_WAIT_MAX_MS);
+    CHECK_EQ_INT(calls, APP_SCAN_WAIT_MAX_MS / APP_SCAN_WAIT_SLICE_MS);
+}
+
+// ------------------------------------------------------------ settings file ----
+TEST(settings_load_policy) {
+    // First boot of a card: write RAM. Read error before anything was read: take the partial
+    // read. Read error later: keep RAM. Only a successful load or a written file allows saves.
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_DEFAULTS, CORE_OK), APP_SET_TAKE_FILE);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_UNREAD, CORE_OK), APP_SET_TAKE_FILE);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_DEFAULTS, CORE_ENOTFOUND), APP_SET_WRITE_RAM);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_UNREAD, CORE_ENOTFOUND), APP_SET_WRITE_RAM);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_DEFAULTS, CORE_EIO), APP_SET_TAKE_PARTIAL);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_DEFAULTS, CORE_ENOMEM), APP_SET_TAKE_PARTIAL);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_SYNCED, CORE_EIO), APP_SET_KEEP_RAM);
+    CHECK_EQ_INT(app_settings_load_action(APP_SET_UNREAD, CORE_EIO), APP_SET_KEEP_RAM);
+    CHECK_EQ_INT(app_settings_source_after(APP_SET_TAKE_FILE), APP_SET_SYNCED);
+    CHECK_EQ_INT(app_settings_source_after(APP_SET_WRITE_RAM), APP_SET_SYNCED);
+    CHECK_EQ_INT(app_settings_source_after(APP_SET_TAKE_PARTIAL), APP_SET_UNREAD);
+    CHECK_EQ_INT(app_settings_source_after(APP_SET_KEEP_RAM), APP_SET_UNREAD);
+    CHECK(app_settings_may_save(APP_SET_SYNCED));
+    CHECK(!app_settings_may_save(APP_SET_UNREAD));
+    CHECK(!app_settings_may_save(APP_SET_DEFAULTS));
+    // Every unreadable outcome forbids saving, every readable one allows it.
+    const int rcs[] = {CORE_OK, CORE_ENOTFOUND, CORE_EIO, CORE_ENOMEM, CORE_EINVAL, CORE_ECORRUPT};
+    for (int src = APP_SET_DEFAULTS; src <= APP_SET_UNREAD; src++) {
+        for (size_t i = 0; i < sizeof rcs / sizeof rcs[0]; i++) {
+            app_set_action_t a = app_settings_load_action((app_set_source_t)src, rcs[i]);
+            bool readable = rcs[i] == CORE_OK || rcs[i] == CORE_ENOTFOUND;
+            CHECK_EQ_INT(app_settings_may_save(app_settings_source_after(a)), readable);
+        }
+    }
+    // Retries: 2 s doubling to the cap, no overflow for silly attempt numbers.
+    CHECK_EQ_INT(app_settings_retry_delay_ms(0), 2000);
+    CHECK_EQ_INT(app_settings_retry_delay_ms(1), 4000);
+    CHECK_EQ_INT(app_settings_retry_delay_ms(4), 32000);
+    CHECK_EQ_INT(app_settings_retry_delay_ms(5), APP_SETTINGS_RETRY_MAX_MS);
+    CHECK_EQ_INT(app_settings_retry_delay_ms(1000000), APP_SETTINGS_RETRY_MAX_MS);
+}
+
+TEST(settings_merge_edits) {
+    // RAM held `base` when the file turned out unreadable; the user changed two settings since.
+    // The late load keeps the file's values except for those two.
+    settings_t base, now, file;
+    settings_defaults(&base);
+    base.brightness = 40;
+    now = base;
+    now.volume_db = -17.0f;
+    now.lang = LANG_EN;
+    settings_defaults(&file);
+    file.brightness = 75;           // from the card, RAM never knew it
+    file.theme = THEME_CONTRAST;
+    file.lang = LANG_RU;
+    CHECK_EQ_INT(app_settings_merge_edits(&file, &base, &now), 2);
+    CHECK_EQ_INT(file.brightness, 75);
+    CHECK_EQ_INT(file.theme, THEME_CONTRAST);
+    CHECK_EQ_INT(file.lang, LANG_EN);
+    CHECK_NEAR(file.volume_db, -17.0, 1e-4);
+    CHECK_EQ_INT(app_settings_merge_edits(&file, &base, &base), 0);
+    CHECK_EQ_INT(app_settings_merge_edits(NULL, &base, &now), 0);
 }
 
 // ------------------------------------------------------------------ paths ----
@@ -563,9 +673,593 @@ TEST(cover_scaler_limits) {
     free(m);
 }
 
+// ------------------------------------------------------------ cover decode ----
+#define DATA(name) COVER_DATA_DIR "/" name
+#define TMP(name) TEST_TMP_DIR "/" name
+
+static uint32_t s_pool[COVER_JPEG_POOL / 4];
+static uint8_t s_io[COVER_IO_BUF];
+
+// The pattern of every test picture (gen_cover_jpegs.py).
+static void cover_pattern(int x, int y, int w, int h, uint8_t *rgb) {
+    rgb[0] = (uint8_t)(w > 1 ? x * 255 / (w - 1) : 0);
+    rgb[1] = (uint8_t)(h > 1 ? y * 255 / (h - 1) : 0);
+    int t = (x + 2 * y) % 256;
+    rgb[2] = (uint8_t)(t < 128 ? 2 * t : 2 * (255 - t) + 1);
+}
+
+typedef struct {
+    int stop_after;  // keep_going() calls before it says stop (-1: never)
+    int reads_left;  // before_read() calls before it says stop (-1: never)
+    int calls, reads;
+} dec_cb_t;
+
+static bool cb_keep_going(void *user) {
+    dec_cb_t *c = (dec_cb_t *)user;
+    c->calls++;
+    return c->stop_after < 0 || c->calls <= c->stop_after;
+}
+
+static bool cb_before_read(void *user) {
+    dec_cb_t *c = (dec_cb_t *)user;
+    c->reads++;
+    return c->reads_left < 0 || c->reads <= c->reads_left;
+}
+
+static long file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    return n;
+}
+
+static cover_dec_result_t decode_path(const char *path, uint64_t offset, long size, uint16_t side, uint16_t *out,
+                                      cover_dec_info_t *info, dec_cb_t *cb) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return COVER_DEC_IO;
+    if (size < 0) size = file_size(path);
+    dec_cb_t none = {.stop_after = -1, .reads_left = -1};
+    const cover_decode_opts_t o = {
+        .pool = s_pool,
+        .io = s_io,
+        .io_size = sizeof s_io,
+        .before_read = cb_before_read,
+        .keep_going = cb_keep_going,
+        .user = cb ? cb : &none,
+    };
+    cover_dec_result_t r = cover_decode_jpeg(f, offset, (uint32_t)size, side, out, &o, info);
+    fclose(f);
+    return r;
+}
+
+// The test pattern as RGB888 (gray: Pillow's conversion to L).
+static uint8_t *make_pattern(int w, int h, bool gray) {
+    uint8_t *rgb = malloc((size_t)w * h * 3);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = rgb + ((size_t)y * w + x) * 3;
+            cover_pattern(x, y, w, h, p);
+            if (gray) p[0] = p[1] = p[2] = (uint8_t)((p[0] * 19595 + p[1] * 38470 + p[2] * 7471 + 0x8000) >> 16);
+        }
+    return rgb;
+}
+
+// Mean and largest absolute error (8-bit units, all channels) of a decoded side x side
+// picture against the box-scaled pattern rgb (w x h).
+static void compare_with_pattern(const uint16_t *out, const uint8_t *rgb, int w, int h, int side, double *mean,
+                                 int *worst) {
+    uint16_t *ref = malloc((size_t)side * side * 2);
+    ref_scale(rgb, w, h, side, ref);
+    double sum = 0;
+    *worst = 0;
+    for (int i = 0; i < side * side; i++) {
+        int a[3] = {(out[i] >> 11) & 31, (out[i] >> 5) & 63, out[i] & 31};
+        int b[3] = {(ref[i] >> 11) & 31, (ref[i] >> 5) & 63, ref[i] & 31};
+        for (int c = 0; c < 3; c++) {
+            int va = c == 1 ? (a[c] << 2 | a[c] >> 4) : (a[c] << 3 | a[c] >> 2);
+            int vb = c == 1 ? (b[c] << 2 | b[c] >> 4) : (b[c] << 3 | b[c] >> 2);
+            int d = abs(va - vb);
+            sum += d;
+            if (d > *worst) *worst = d;
+        }
+    }
+    *mean = sum / (side * side * 3.0);
+    free(ref);
+}
+
+TEST(cover_scale_choice) {
+    CHECK_EQ_INT(cover_pick_scale(160, 120, 144), 0);    // smaller than the cover: no descaling
+    CHECK_EQ_INT(cover_pick_scale(600, 600, 144), 2);    // 150 >= 144 > 75
+    CHECK_EQ_INT(cover_pick_scale(1203, 1001, 144), 2);  // 1001 / 8 = 125 < 144
+    CHECK_EQ_INT(cover_pick_scale(1301, 1250, 144), 3);
+    CHECK_EQ_INT(cover_pick_scale(288, 288, 144), 1);
+    CHECK_EQ_INT(cover_pick_scale(287, 288, 144), 0);
+    CHECK_EQ_INT(cover_pick_scale(3000, 3000, 144), 3);
+    CHECK_EQ_INT(cover_pick_scale(7000, 7000, 144), 3);  // under COVER_MAX_PIXELS
+    CHECK_EQ_INT(cover_pick_scale(8000, 8000, 144), -1);
+    CHECK_EQ_INT(cover_pick_scale(65535, 65535, 144), -1);
+    CHECK_EQ_INT(cover_pick_scale(4000, 1100, 144), 3);  // 1/4 would IDCT 4.4 Mpx: 1/8 instead
+    CHECK_EQ_INT(cover_pick_scale(10000, 100, 144), 2);  // 1/4 keeps the width under COVER_MAX_SRC
+    CHECK_EQ_INT(cover_pick_scale(40000, 600, 144), -1); // still 5000 wide at 1/8
+    CHECK_EQ_INT(cover_pick_scale(0, 10, 144), -1);
+    CHECK_EQ_INT(cover_pick_scale(10, 10, 0), -1);
+    CHECK_EQ_INT(cover_pick_scale(1, 1, 512), 0);
+    // The largest scale whose output still covers side x side, within the work caps.
+    int bad = 0;
+    for (int i = 0; i < 20000; i++) {
+        uint32_t w = 1 + rnd() % 6000, h = 1 + rnd() % 6000;
+        uint16_t side = (uint16_t)(1 + rnd() % 512);
+        int sc = cover_pick_scale(w, h, side);
+        if (sc < 0) {
+            // Pictures that fit the scaler are always decoded.
+            bad += (uint64_t)w * h <= COVER_MAX_IDCT_PIXELS && w <= COVER_MAX_SRC && h <= COVER_MAX_SRC;
+            continue;
+        }
+        uint32_t sw = w >> sc, sh = h >> sc;
+        bad += sc > 3 || !sw || !sh || sw > COVER_MAX_SRC || sh > COVER_MAX_SRC;
+        bad += sc < 3 && (uint64_t)w * h > COVER_MAX_IDCT_PIXELS;
+        if ((uint64_t)w * h <= COVER_MAX_IDCT_PIXELS && w <= COVER_MAX_SRC && h <= COVER_MAX_SRC) {
+            if (w >= side && h >= side) bad += sw < side || sh < side;  // never upscaled by the choice
+            bad += sc < 3 && (w >> (sc + 1)) >= side && (h >> (sc + 1)) >= side;  // the largest one
+        }
+    }
+    CHECK_EQ_INT(bad, 0);
+}
+
+TEST(cover_decode_layouts) {
+    static const struct {
+        const char *name;
+        int w, h;
+        bool gray;
+    } pics[] = {
+        {"s444_160x120.jpg", 160, 120, false},     {"s420_600x600.jpg", 600, 600, false},
+        {"s422_1203x1001.jpg", 1203, 1001, false}, {"s420_rst_1301x1250.jpg", 1301, 1250, false},
+        {"gray_333x217.jpg", 333, 217, true},
+    };
+    static const uint16_t sides[] = {144, 32, 60, 100, 200, 37};
+    uint16_t *out = malloc(512 * 512 * 2);
+    bool scales_seen[4] = {false, false, false, false};
+    for (size_t i = 0; i < sizeof pics / sizeof pics[0]; i++) {
+        uint8_t *rgb = make_pattern(pics[i].w, pics[i].h, pics[i].gray);
+        for (size_t k = 0; k < sizeof sides / sizeof sides[0]; k++) {
+            cover_dec_info_t info;
+            dec_cb_t cb = {.stop_after = -1, .reads_left = -1};
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", COVER_DATA_DIR, pics[i].name);
+            cover_dec_result_t r = decode_path(path, 0, -1, sides[k], out, &info, &cb);
+            CHECK_EQ_INT(r, COVER_DEC_OK);
+            if (r != COVER_DEC_OK) {
+                printf("  %s at %u: %s\n", pics[i].name, sides[k], cover_dec_result_name(r));
+                continue;
+            }
+            CHECK_EQ_INT(info.width, pics[i].w);
+            CHECK_EQ_INT(info.height, pics[i].h);
+            CHECK_EQ_INT(info.scale, cover_pick_scale((uint32_t)pics[i].w, (uint32_t)pics[i].h, sides[k]));
+            if (info.scale >= 0 && info.scale <= 3) scales_seen[info.scale] = true;
+            CHECK(cb.calls > 0 && cb.reads > 0);
+            double mean;
+            int worst;
+            compare_with_pattern(out, rgb, pics[i].w, pics[i].h, sides[k], &mean, &worst);
+            // At 1/8 TJpgDec takes one chroma value per MCU (16 x 16 pixels for 4:2:0), so
+            // the blue stripes of the pattern blur more there.
+            bool coarse = info.scale == 3 && !pics[i].gray && strncmp(pics[i].name, "s444", 4) != 0;
+            double mean_max = coarse ? 12.0 : 6.0;
+            int worst_max = coarse ? 110 : 64;
+            CHECK(mean < mean_max);
+            CHECK(worst < worst_max);
+            if (mean >= mean_max || worst >= worst_max)
+                printf("  %s at %u (1/%d): mean error %.2f, worst %d\n", pics[i].name, sides[k], 1 << info.scale,
+                       mean, worst);
+        }
+        free(rgb);
+    }
+    for (int sc = 0; sc < 4; sc++) CHECK(scales_seen[sc]);
+    free(out);
+}
+
+// The whole picture straight from TJpgDec at 1/2^scale, RGB888.
+typedef struct {
+    FILE *f;
+    uint8_t *rgb;
+    int w, h;
+} raw_img_t;
+
+static size_t raw_in(JDEC *jd, uint8_t *buf, size_t n) {
+    raw_img_t *r = (raw_img_t *)jd->device;
+    if (buf) return fread(buf, 1, n, r->f);
+    return fseek(r->f, (long)n, SEEK_CUR) == 0 ? n : 0;
+}
+
+static int raw_out(JDEC *jd, void *bitmap, JRECT *rc) {
+    raw_img_t *r = (raw_img_t *)jd->device;
+    int bw = rc->right - rc->left + 1;
+    if (rc->right >= r->w || rc->bottom >= r->h) return 0;
+    for (int y = rc->top; y <= rc->bottom; y++) {
+        memcpy(r->rgb + ((size_t)y * r->w + rc->left) * 3, (const uint8_t *)bitmap + (size_t)(y - rc->top) * bw * 3,
+               (size_t)bw * 3);
+    }
+    return 1;
+}
+
+static uint8_t *raw_decode(const char *path, int scale, int *w, int *h) {
+    raw_img_t r;
+    memset(&r, 0, sizeof r);
+    r.f = fopen(path, "rb");
+    if (!r.f) return NULL;
+    JDEC jd;
+    bool ok = jd_prepare(&jd, raw_in, s_pool, sizeof s_pool, &r) == JDR_OK;
+    if (ok) {
+        r.w = jd.width >> scale;
+        r.h = jd.height >> scale;
+        r.rgb = calloc((size_t)r.w * r.h, 3);
+        ok = r.rgb && jd_decomp(&jd, raw_out, (uint8_t)scale) == JDR_OK;
+    }
+    fclose(r.f);
+    if (!ok) {
+        free(r.rgb);
+        return NULL;
+    }
+    *w = r.w;
+    *h = r.h;
+    return r.rgb;
+}
+
+static int luma(const uint8_t *p) { return (p[0] * 299 + p[1] * 587 + p[2] * 114 + 500) / 1000; }
+
+TEST(tjpgd_descaling) {
+    // 1/2 and 1/4 average the 2 x 2 and 4 x 4 squares of the full decode (rounded down) and
+    // must match it exactly. 1/8 uses the DC value of each 8 x 8 block instead of the IDCT:
+    // its luma is the block average up to rounding.
+    static const char *const names[] = {"s444_160x120.jpg", "s420_600x600.jpg", "s422_1203x1001.jpg",
+                                        "s420_rst_1301x1250.jpg", "gray_333x217.jpg"};
+    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", COVER_DATA_DIR, names[k]);
+        int fw = 0, fh = 0;
+        uint8_t *full = raw_decode(path, 0, &fw, &fh);
+        CHECK(full != NULL);
+        if (!full) continue;
+        for (int sc = 1; sc <= 3; sc++) {
+            int sw = 0, sh = 0;
+            uint8_t *small = raw_decode(path, sc, &sw, &sh);
+            CHECK(small != NULL);
+            if (!small) continue;
+            CHECK_EQ_INT(sw, fw >> sc);
+            CHECK_EQ_INT(sh, fh >> sc);
+            int n = 1 << sc, mismatches = 0;
+            double luma_err = 0;
+            for (int y = 0; y < sh; y++) {
+                for (int x = 0; x < sw; x++) {
+                    uint32_t sum[3] = {0, 0, 0};
+                    for (int yy = 0; yy < n; yy++) {
+                        const uint8_t *row = full + ((size_t)(y * n + yy) * fw + (size_t)x * n) * 3;
+                        for (int xx = 0; xx < n * 3; xx++) sum[xx % 3] += row[xx];
+                    }
+                    const uint8_t *p = small + ((size_t)y * sw + x) * 3;
+                    uint8_t avg[3];
+                    for (int c = 0; c < 3; c++) {
+                        avg[c] = (uint8_t)(sc < 3 ? sum[c] >> (2 * sc) : (sum[c] + 32) / 64);
+                        if (sc < 3) mismatches += p[c] != avg[c];
+                    }
+                    luma_err += abs(luma(p) - luma(avg));
+                }
+            }
+            luma_err /= (double)sw * sh;
+            CHECK_EQ_INT(mismatches, 0);
+            CHECK(luma_err < 2.0);
+            if (mismatches || luma_err >= 2.0)
+                printf("  %s 1/%d: %d mismatches, luma error %.2f\n", names[k], n, mismatches, luma_err);
+            free(small);
+        }
+        free(full);
+    }
+}
+
+static bool write_bytes(const char *path, const uint8_t *data, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static uint8_t *read_all(const char *path, size_t *n) {
+    long sz = file_size(path);
+    FILE *f = fopen(path, "rb");
+    if (sz <= 0 || !f) {
+        if (f) fclose(f);
+        return NULL;
+    }
+    uint8_t *b = malloc((size_t)sz);
+    *n = fread(b, 1, (size_t)sz, f);
+    fclose(f);
+    return b;
+}
+
+TEST(cover_decode_embedded_and_refused) {
+    uint16_t *a = malloc(144 * 144 * 2), *b = malloc(144 * 144 * 2);
+    cover_dec_info_t info;
+    // A picture inside a bigger file (an embedded cover) decodes exactly like the file.
+    size_t n = 0;
+    uint8_t *jpg = read_all(DATA("s420_600x600.jpg"), &n);
+    CHECK(jpg != NULL);
+    if (!jpg) return;
+    uint8_t *track = malloc(n + 2000);
+    for (size_t i = 0; i < n + 2000; i++) track[i] = (uint8_t)rnd();
+    memcpy(track + 777, jpg, n);
+    CHECK(write_bytes(TMP("cover_track.bin"), track, n + 2000));
+    CHECK_EQ_INT(decode_path(DATA("s420_600x600.jpg"), 0, -1, 144, a, &info, NULL), COVER_DEC_OK);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, (long)n, 144, b, &info, NULL), COVER_DEC_OK);
+    CHECK(memcmp(a, b, 144 * 144 * 2) == 0);
+    // The reader never goes past offset + size: cut short, the picture is corrupt.
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, (long)(n * 6 / 10), 144, b, &info, NULL), COVER_DEC_CORRUPT);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 778, (long)n, 144, b, &info, NULL), COVER_DEC_NOT_JPEG);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, 3, 144, b, &info, NULL), COVER_DEC_NOT_JPEG);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, COVER_MAX_JPEG_BYTES + 1L, 144, b, &info, NULL),
+                 COVER_DEC_TOO_LARGE);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, (long)n, 0, b, &info, NULL), COVER_DEC_BAD_ARGS);
+    CHECK_EQ_INT(decode_path(TMP("cover_track.bin"), 777, (long)n, COVER_MAX_SIDE + 1, b, &info, NULL),
+                 COVER_DEC_BAD_ARGS);
+    // Formats TJpgDec does not take, and not a JPEG at all.
+    CHECK_EQ_INT(decode_path(DATA("prog_300x300.jpg"), 0, -1, 144, b, &info, NULL), COVER_DEC_UNSUPPORTED);
+    CHECK_EQ_INT(decode_path(DATA("cmyk_64x64.jpg"), 0, -1, 144, b, &info, NULL), COVER_DEC_UNSUPPORTED);
+    CHECK_EQ_INT(decode_path(DATA("png_40x30.png"), 0, -1, 144, b, &info, NULL), COVER_DEC_NOT_JPEG);
+    // A header that claims a huge picture is refused before any decoding; a zero size is corrupt.
+    uint8_t *big = malloc(n);
+    memcpy(big, jpg, n);
+    size_t sof = 0;
+    for (size_t i = 2; i + 9 < n; i++) {
+        if (big[i] == 0xFF && big[i + 1] == 0xC0) {
+            sof = i;
+            break;
+        }
+    }
+    CHECK(sof > 0);
+    big[sof + 5] = big[sof + 7] = 0xEA;  // 60000 x 60000
+    big[sof + 6] = big[sof + 8] = 0x60;
+    CHECK(write_bytes(TMP("cover_big.jpg"), big, n));
+    dec_cb_t cb = {.stop_after = -1, .reads_left = -1};
+    CHECK_EQ_INT(decode_path(TMP("cover_big.jpg"), 0, -1, 144, b, &info, &cb), COVER_DEC_TOO_LARGE);
+    CHECK_EQ_INT(info.width, 60000);
+    CHECK_EQ_INT(cb.calls, 0);
+    big[sof + 5] = big[sof + 6] = 0;
+    CHECK(write_bytes(TMP("cover_big.jpg"), big, n));
+    CHECK_EQ_INT(decode_path(TMP("cover_big.jpg"), 0, -1, 144, b, &info, NULL), COVER_DEC_CORRUPT);
+    // The callbacks stop a decode.
+    dec_cb_t stop = {.stop_after = 10, .reads_left = -1};
+    CHECK_EQ_INT(decode_path(DATA("s420_600x600.jpg"), 0, -1, 144, b, &info, &stop), COVER_DEC_ABORTED);
+    CHECK_EQ_INT(stop.calls, 11);
+    dec_cb_t noread = {.stop_after = -1, .reads_left = 1};
+    CHECK_EQ_INT(decode_path(DATA("s420_600x600.jpg"), 0, -1, 144, b, &info, &noread), COVER_DEC_ABORTED);
+    dec_cb_t first = {.stop_after = -1, .reads_left = 0};
+    CHECK_EQ_INT(decode_path(DATA("s420_600x600.jpg"), 0, -1, 144, b, &info, &first), COVER_DEC_ABORTED);
+    remove(TMP("cover_track.bin"));
+    remove(TMP("cover_big.jpg"));
+    free(big);
+    free(track);
+    free(jpg);
+    free(a);
+    free(b);
+}
+
+TEST(cover_decode_corrupt_data) {
+    // Random damage anywhere in the file (headers, tables, scan data, markers) and random
+    // truncation: every decode ends with a result, none crashes or hangs.
+    static const char *const names[] = {"s420_600x600.jpg", "s444_160x120.jpg", "gray_333x217.jpg",
+                                        "s420_rst_1301x1250.jpg"};
+    uint16_t *out = malloc(144 * 144 * 2);
+    int results[COVER_DEC_BAD_ARGS + 1] = {0}, bad = 0;
+    for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", COVER_DATA_DIR, names[k]);
+        size_t n = 0;
+        uint8_t *orig = read_all(path, &n);
+        CHECK(orig != NULL);
+        if (!orig) continue;
+        uint8_t *buf = malloc(n);
+        static const int rounds_of[] = {40, 100, 80, 6};
+        int rounds = rounds_of[k];
+        for (int it = 0; it < rounds; it++) {
+            memcpy(buf, orig, n);
+            size_t len = n;
+            int hits = 1 + (int)(rnd() % 8);
+            for (int j = 0; j < hits; j++) {
+                size_t pos = rnd() % n;
+                if (it % 3 == 0) pos = 2 + rnd() % (n < 700 ? n - 2 : 700);  // the headers
+                buf[pos] = (it % 5 == 0) ? 0xFF : (uint8_t)rnd();
+            }
+            if (it % 4 == 1) len = 3 + rnd() % (n - 3);
+            CHECK(write_bytes(TMP("cover_fuzz.jpg"), buf, len));
+            cover_dec_info_t info;
+            uint16_t side = (it & 1) ? 144 : 40;  // the IDCT path and the DC-only 1/8 path
+            cover_dec_result_t r = decode_path(TMP("cover_fuzz.jpg"), 0, -1, side, out, &info, NULL);
+            if ((int)r < 0 || r > COVER_DEC_BAD_ARGS || r == COVER_DEC_BAD_ARGS || r == COVER_DEC_ABORTED) {
+                bad++;
+            } else {
+                results[r]++;
+            }
+        }
+        free(buf);
+        free(orig);
+    }
+    CHECK_EQ_INT(bad, 0);
+    CHECK(results[COVER_DEC_CORRUPT] + results[COVER_DEC_UNSUPPORTED] > 0);
+    remove(TMP("cover_fuzz.jpg"));
+    free(out);
+}
+
+// --------------------------------------------------------------- cover caches ----
+static cover_req_t req(const char *path, uint64_t off, uint32_t size, uint16_t side) {
+    cover_req_t r;
+    memset(&r, 0, sizeof r);
+    CHECK(cover_req_set(&r, path, off, size, side));
+    return r;
+}
+
+TEST(cover_lru) {
+    CHECK_EQ_INT(cover_lru_cap_for(144, 192 * 1024), 4);
+    CHECK_EQ_INT(cover_lru_cap_for(200, 192 * 1024), 2);
+    CHECK_EQ_INT(cover_lru_cap_for(512, 192 * 1024), 1);
+    CHECK_EQ_INT(cover_lru_cap_for(0, 192 * 1024), 1);
+    cover_req_t r;
+    CHECK(!cover_req_set(&r, "", 0, 0, 144));
+    char longp[CORE_PATH_MAX + 8];
+    memset(longp, 'a', sizeof longp - 1);
+    longp[sizeof longp - 1] = 0;
+    CHECK(!cover_req_set(&r, longp, 0, 0, 144));
+
+    cover_lru_t l;
+    cover_lru_init(&l, 3);
+    enum { SIDE = 4, PX = SIDE * SIDE };
+    uint16_t bufs[6][PX];
+    cover_req_t a = req("/sdcard/A/01.flac", 100, 5000, SIDE), b = req("/sdcard/B/01.flac", 0, 0, SIDE),
+                c = req("/sdcard/C/01.mp3", 64, 9000, SIDE), d = req("/sdcard/D/01.flac", 100, 5000, SIDE);
+    CHECK(cover_lru_get(&l, &a) == NULL);
+    uint16_t *px;
+    size_t bytes;
+    cover_req_t *reqs[] = {&a, &b, &c};
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < PX; k++) bufs[i][k] = (uint16_t)(i * 100 + k);
+        px = bufs[i];
+        bytes = sizeof bufs[i];
+        cover_lru_put(&l, reqs[i], true, &px, &bytes);
+        CHECK(px == NULL);  // empty slots held no buffer
+        CHECK_EQ_INT(bytes, 0);
+    }
+    const cover_lru_entry_t *e = cover_lru_get(&l, &b);
+    CHECK(e && e->ok && e->px == bufs[1] && e->px[3] == 103);
+    // Same path, other offset or side: another picture.
+    cover_req_t a2 = req("/sdcard/A/01.flac", 101, 5000, SIDE), a3 = req("/sdcard/A/01.flac", 100, 5000, SIDE + 1);
+    CHECK(cover_lru_get(&l, &a2) == NULL);
+    CHECK(cover_lru_get(&l, &a3) == NULL);
+    CHECK(cover_lru_get(&l, &c) != NULL);
+    // Full: d replaces the least recently used (a); its buffer comes back for reuse.
+    px = bufs[3];
+    bytes = sizeof bufs[3];
+    cover_lru_put(&l, &d, true, &px, &bytes);
+    CHECK(px == bufs[0]);
+    CHECK_EQ_INT(bytes, sizeof bufs[0]);
+    CHECK(cover_lru_get(&l, &a) == NULL);
+    CHECK(cover_lru_get(&l, &d) != NULL && cover_lru_get(&l, &d)->px == bufs[3]);
+    // A negative entry keeps the slot's buffer and the caller's.
+    px = bufs[4];
+    cover_lru_put(&l, &a, false, &px, &bytes);
+    CHECK(px == bufs[4]);
+    e = cover_lru_get(&l, &a);
+    CHECK(e && !e->ok);
+    // Storing a picture for an entry replaces it in place (no second entry).
+    px = bufs[5];
+    bytes = sizeof bufs[5];
+    cover_lru_put(&l, &a, true, &px, &bytes);
+    e = cover_lru_get(&l, &a);
+    CHECK(e && e->ok && e->px == bufs[5]);
+    int found = 0;
+    for (uint32_t i = 0; i < l.cap; i++) found += l.e[i].used && cover_req_equal(&l.e[i].req, &a);
+    CHECK_EQ_INT(found, 1);
+    // Invalidate forgets everything; the buffers stay for the next pictures.
+    cover_lru_invalidate(&l);
+    CHECK(cover_lru_get(&l, &a) == NULL && cover_lru_get(&l, &d) == NULL);
+    int held = 0;
+    for (uint32_t i = 0; i < COVER_LRU_MAX; i++) held += cover_lru_take_buffer(&l, i) != NULL;
+    CHECK_EQ_INT(held, 3);
+    CHECK(cover_lru_take_buffer(&l, COVER_LRU_MAX) == NULL);
+}
+
+static int s_pace_calls, s_pace_stop_at;
+static bool pace_cb(void *user, bool write) {
+    (void)user;
+    (void)write;
+    return ++s_pace_calls != s_pace_stop_at;
+}
+
+TEST(cover_card_cache) {
+    char key[COVER_KEY_MAX + 1], key2[COVER_KEY_MAX + 1], file[512], tmp[512];
+    cover_src_t src = {.path = "/sdcard/Музыка/A/01.flac", .offset = 1234, .size = 56789, .mtime = 1700000000,
+                       .side = 144};
+    size_t klen = cover_src_key(&src, key, sizeof key);
+    CHECK(klen > 0 && klen == strlen(key));
+    CHECK(strstr(key, "\n1234 56789 1700000000 144") != NULL);
+    src.mtime = 1700000002;  // the file was replaced: another key
+    CHECK(cover_src_key(&src, key2, sizeof key2) > 0 && strcmp(key, key2) != 0);
+    CHECK_EQ_INT(cover_src_key(&src, key2, 10), 0);
+    CHECK(cover_cache_file("/sdcard/.player/covers", key, false, file, sizeof file));
+    CHECK_EQ_INT(strlen(file), strlen("/sdcard/.player/covers/") + 12);
+    CHECK(strcmp(file + strlen(file) - 4, ".bin") == 0);
+    CHECK(cover_cache_file("/x", key, true, tmp, sizeof tmp) && strcmp(tmp + strlen(tmp) - 4, ".tmp") == 0);
+    CHECK(!cover_cache_file("/sdcard/.player/covers", key, false, file, 20));
+
+    // Round trip in the build folder; any mismatch or damage reads as a miss.
+    enum { SIDE = 70 };  // 9800 bytes of pixels: three 4 KiB chunks
+    uint16_t px[SIDE * SIDE], back[SIDE * SIDE];
+    for (int i = 0; i < SIDE * SIDE; i++) px[i] = (uint16_t)rnd();
+    CHECK(cover_cache_file(TEST_TMP_DIR, key, false, file, sizeof file));
+    CHECK(cover_cache_file(TEST_TMP_DIR, key, true, tmp, sizeof tmp));
+    remove(file);
+    CHECK(!cover_cache_load(file, key, SIDE, back, NULL, NULL));
+    CHECK_EQ_INT(cover_cache_store(file, key, SIDE, px, NULL, NULL), CORE_OK);
+    CHECK(file_size(tmp) < 0);
+    memset(back, 0, sizeof back);
+    CHECK(cover_cache_load(file, key, SIDE, back, NULL, NULL));
+    CHECK(memcmp(px, back, sizeof px) == 0);
+    CHECK(!cover_cache_load(file, key2, SIDE, back, NULL, NULL));  // another picture
+    CHECK(!cover_cache_load(file, key, SIDE + 1, back, NULL, NULL));
+    // Damage: a pixel, the key, a truncated and an extended file.
+    size_t n = 0;
+    uint8_t *raw = read_all(file, &n);
+    CHECK(raw && n == COVER_FILE_HEADER + klen + sizeof px);
+    if (raw) {
+        size_t spots[] = {n - 1, COVER_FILE_HEADER + 3, 13, 5};
+        for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
+            raw[spots[i]] ^= 0x10;
+            CHECK(write_bytes(file, raw, n));
+            CHECK(!cover_cache_load(file, key, SIDE, back, NULL, NULL));
+            raw[spots[i]] ^= 0x10;
+        }
+        CHECK(write_bytes(file, raw, n - 1));
+        CHECK(!cover_cache_load(file, key, SIDE, back, NULL, NULL));
+        uint8_t *longer = malloc(n + 1);
+        memcpy(longer, raw, n);
+        longer[n] = 0;
+        CHECK(write_bytes(file, longer, n + 1));
+        CHECK(!cover_cache_load(file, key, SIDE, back, NULL, NULL));
+        free(longer);
+        CHECK(write_bytes(file, raw, n));
+        CHECK(cover_cache_load(file, key, SIDE, back, NULL, NULL));
+        free(raw);
+    }
+    // Storing over an invalid file replaces it.
+    CHECK(write_bytes(file, (const uint8_t *)"junk", 4));
+    CHECK_EQ_INT(cover_cache_store(file, key, SIDE, px, NULL, NULL), CORE_OK);
+    CHECK(cover_cache_load(file, key, SIDE, back, NULL, NULL));
+    // Pacing: the write is given up at any point and leaves no file behind; the load too.
+    remove(file);
+    for (int stop = 1; stop <= 4; stop++) {
+        s_pace_calls = 0;
+        s_pace_stop_at = stop;
+        CHECK_EQ_INT(cover_cache_store(file, key, SIDE, px, pace_cb, NULL), CORE_EAGAIN);
+        CHECK(file_size(file) < 0);
+        CHECK(file_size(tmp) < 0);
+    }
+    s_pace_calls = 0;
+    s_pace_stop_at = -1;
+    CHECK_EQ_INT(cover_cache_store(file, key, SIDE, px, pace_cb, NULL), CORE_OK);
+    CHECK_EQ_INT(s_pace_calls, 4);
+    s_pace_calls = 0;
+    s_pace_stop_at = 2;
+    CHECK(!cover_cache_load(file, key, SIDE, back, pace_cb, NULL));
+    s_pace_stop_at = -1;
+    CHECK(cover_cache_load(file, key, SIDE, back, pace_cb, NULL));
+    CHECK_EQ_INT(cover_cache_store("/no/such/dir/x.bin", key, SIDE, px, NULL, NULL), CORE_EIO);
+    CHECK_EQ_INT(cover_cache_store(TMP("x.jpg"), key, SIDE, px, NULL, NULL), CORE_EINVAL);
+    remove(file);
+}
+
 TEST_MAIN(RUN(version_board_tag) RUN(version_tag_matches) RUN(boot_action) RUN(image_check)
-              RUN(dsp_config_from_settings) RUN(battery_policy) RUN(auto_off) RUN(auto_off_hold) RUN(cpu_boost)
-                  RUN(scan_pacing) RUN(paths)
-                  RUN(eq_preset_names) RUN(utf8_complete_len) RUN(ra_next_read) RUN(ra_ring_basic)
-                      RUN(ra_ring_model) RUN(cover_scaler_matches_reference) RUN(cover_scaler_colors)
-                          RUN(cover_scaler_limits))
+              RUN(dsp_config_from_settings) RUN(settings_load_policy) RUN(settings_merge_edits) RUN(battery_policy)
+                  RUN(auto_off) RUN(auto_off_hold) RUN(cpu_boost) RUN(scan_pacing) RUN(paths)
+                      RUN(eq_preset_names) RUN(utf8_complete_len) RUN(ra_next_read) RUN(ra_ring_basic)
+                          RUN(ra_ring_model) RUN(cover_scaler_matches_reference) RUN(cover_scaler_colors)
+                              RUN(cover_scaler_limits) RUN(cover_scale_choice) RUN(tjpgd_descaling)
+                                  RUN(cover_decode_layouts)
+                                  RUN(cover_decode_embedded_and_refused) RUN(cover_decode_corrupt_data)
+                                      RUN(cover_lru) RUN(cover_card_cache))

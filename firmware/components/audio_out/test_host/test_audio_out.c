@@ -221,6 +221,42 @@ static sbc_params_t sbc(uint32_t rate, sbc_mode_t mode, uint8_t bp) {
     return p;
 }
 
+TEST(dop_silence) {
+    // The DSD idle pattern under alternating markers, the same word in both channels, in the
+    // layout of the core's DoP frames (marker << 24 | first byte << 16 | second byte << 8).
+    int32_t f[9 * 2];
+    uint32_t phase = 0;
+    wired_dop_silence(f, 9, &phase);
+    CHECK_EQ_INT(phase, 1);  // 9 frames: the next one carries 0xFA
+    for (int i = 0; i < 9; i++) {
+        uint32_t want = (i & 1) ? 0xFA696900u : 0x05696900u;
+        CHECK_EQ_INT((uint32_t)f[2 * i], want);
+        CHECK_EQ_INT(f[2 * i], f[2 * i + 1]);
+    }
+    // Continued in pieces of any length, the markers keep alternating across the joins.
+    int32_t g[64 * 2];
+    uint32_t marker_prev = 0xFAu, joins_ok = 1;
+    phase = 0;
+    for (uint32_t piece = 1; piece <= 11; piece++) {
+        wired_dop_silence(g, piece, &phase);
+        for (uint32_t i = 0; i < piece; i++) {
+            uint32_t m = (uint32_t)g[2 * i] >> 24;
+            if (m == marker_prev || (m != 0x05u && m != 0xFAu)) joins_ok = 0;
+            marker_prev = m;
+        }
+    }
+    CHECK(joins_ok);
+    // The phase after a frame of the stream: the silence continues its marker sequence.
+    CHECK_EQ_INT(wired_dop_phase_after((int32_t)0x05123400u), 1);
+    CHECK_EQ_INT(wired_dop_phase_after((int32_t)0xFA123400u), 0);
+    CHECK_EQ_INT(wired_dop_phase_after(0), 0);
+    phase = wired_dop_phase_after((int32_t)0x05ABCD00u);
+    wired_dop_silence(f, 1, &phase);
+    CHECK_EQ_INT((uint32_t)f[0] >> 24, 0xFAu);
+    wired_dop_silence(NULL, 4, &phase);  // nothing written, phase unchanged
+    CHECK_EQ_INT(phase, 0);
+}
+
 TEST(sbc_frame_and_bitrate) {
     sbc_params_t p = sbc(44100, SBC_MODE_JOINT, 53);
     CHECK_EQ_INT(sbc_frame_length(&p), 119);
@@ -917,6 +953,7 @@ TEST(bt_devices_parse_fuzz) {
 
 TEST_MAIN(RUN(pcm5102_plans) RUN(cs43131_plans_i2s0_route) RUN(cs43131_plans_apll_route) RUN(mclk_family_change)
               RUN(negotiate_rates) RUN(negotiate_format_fields) RUN(describe_strings) RUN(cs_volume_codes)
+                  RUN(dop_silence)
                   RUN(sbc_frame_and_bitrate) RUN(sbc_cie_decode) RUN(sbc_bluedroid_bitpool_search) RUN(sbc_xq_caps)
                       RUN(fifo_init_and_limits) RUN(fifo_wraparound) RUN(fifo_prebuffer_and_underrun)
                           RUN(fifo_flush) RUN(fifo_q31_conversion) RUN(fifo_interleaving_stress)

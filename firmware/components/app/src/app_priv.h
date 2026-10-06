@@ -6,6 +6,7 @@
 //   reader  core 0, prio 15  readahead from the card into PSRAM rings     readahead.c
 //   ui      core 0, prio 5   LVGL, input, events, screen and power rules  ui_task.c
 //   svc     core 0, prio 4   storage, settings/state saves, modes, OTA    app.c
+//   cover   core 0, prio 2   album art decoding and its caches            cover.c
 //   scan    core 0, prio 1   library scan, paced by the readahead level   scan.c
 //
 // Session: while a card is mounted there is one library_t and one player_t bound to it
@@ -35,6 +36,7 @@ extern "C" {
 #define APP_STATE_DIR APP_MOUNT "/.player"
 #define APP_DB_DIR APP_STATE_DIR "/db"
 #define APP_SETTINGS_PATH APP_STATE_DIR "/settings.ini"
+#define APP_COVER_DIR APP_STATE_DIR "/covers"
 #define APP_UPDATE_DIR APP_MOUNT "/update"
 #define APP_UPDATE_FILE APP_UPDATE_DIR "/firmware.bin"
 
@@ -137,7 +139,13 @@ extern volatile bool g_app_playing;     // app.c: the player last reported PLAYI
 bool scan_init(void);
 void scan_throttle(void *user);         // library_config_t.throttle
 void scan_request(bool full);
-void scan_cancel_and_wait(uint32_t timeout_ms);
+// Cancel the running scan and wait until it no longer uses the library. False on timeout.
+bool scan_cancel_and_wait(uint32_t timeout_ms);
+// After scan_cancel_and_wait() timed out: if the scan still works on lib, the scan task takes
+// it over and closes it when library_scan() returns (true). False: the scan does not hold
+// lib, the caller closes it.
+bool scan_adopt_library(library_t *lib);
+bool scan_close_pending(void);          // a handed-over library is not closed yet: mount no card
 bool scan_running(void);
 
 // ---- mode.c ------------------------------------------------------------------------
@@ -187,7 +195,15 @@ bool app_efuse_pending(void);
 void app_efuse_set_pending(bool pending);
 
 // ---- cover.c -----------------------------------------------------------------------
+bool cover_init(void);                // starts the cover task (paused until cover_resume)
+// ui_model.h load_cover: never blocks. True with out filled when the picture is in the RAM
+// cache; else false, and EV_COVER_READY follows (a decode is queued, or a = 0 at once when
+// there is nothing to decode).
 bool cover_load(const char *path, uint64_t offset, uint32_t size, uint16_t *out_rgb565, uint16_t side);
+// Session teardown: drop the queued request, stop the running one and wait until the cover
+// task no longer touches the card (false on timeout). Requests wait until cover_resume().
+bool cover_cancel_and_wait(uint32_t timeout_ms);
+void cover_resume(void);              // a card session is up
 
 #ifdef __cplusplus
 }

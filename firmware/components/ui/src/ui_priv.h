@@ -411,6 +411,9 @@ extern const ui_screen_ops_t scr_playlists_ops;  // arg: NULL
 extern const ui_screen_ops_t scr_playlist_ops;   // arg: const char *path of .m3u/.m3u8/.cue
 extern const ui_screen_ops_t scr_queue_ops;
 extern const ui_screen_ops_t scr_now_ops;
+// EV_COVER_READY for the cover cache of Now Playing (scr_now.c), whatever is on screen.
+void ui_cover_ready(const core_event_t *ev);
+void ui_cover_reset(void);  // card change: forget the cached picture
 extern const ui_screen_ops_t scr_bt_ops;
 extern const ui_screen_ops_t scr_wifi_ops;
 extern const ui_screen_ops_t scr_signal_ops;

@@ -114,16 +114,60 @@ TEST(list_and_sort) {
     CHECK_STR(paths[2], ROOT "/dir/10.mp3");
     CHECK_STR(paths[3], ROOT "/dir/Track.WAV");
     CHECK_EQ_INT(fs_listing_audio_paths(l, dir, paths, 2), 2);
+    CHECK(!fs_listing_truncated(l));
     fs_listing_free(l);
 
     // RAM limit.
     l = fs_list_dir(dir, 3);
     CHECK(l != NULL);
     CHECK_EQ_INT(fs_listing_count(l), 3);
+    CHECK(fs_listing_truncated(l));
+    fs_listing_free(l);
+    l = fs_list_dir(dir, 11);  // exactly as many as the folder has: nothing left out
+    CHECK_EQ_INT(fs_listing_count(l), 11);
+    CHECK(!fs_listing_truncated(l));
+    fs_listing_free(l);
+    l = fs_list_dir(dir, 10);
+    CHECK_EQ_INT(fs_listing_count(l), 10);
+    CHECK(fs_listing_truncated(l));
     fs_listing_free(l);
     CHECK(fs_list_dir(ROOT "/missing", 0) == NULL);
     fs_listing_free(NULL);
     CHECK_EQ_INT(fs_listing_count(NULL), 0);
+    CHECK(!fs_listing_truncated(NULL));
+}
+
+// The entry array grows 64, 128, ...: an allocator that refuses more than 64 entries
+// cuts a 100-file folder short, and the listing says so.
+static size_t s_grow_limit;
+static void *grow_limited_alloc(size_t n) { return malloc(n ? n : 1); }
+static void *grow_limited_realloc(void *p, size_t n) { return n > s_grow_limit ? NULL : realloc(p, n ? n : 1); }
+static void grow_limited_free(void *p) { free(p); }
+static const core_allocator_t k_grow_limited = {grow_limited_alloc, grow_limited_alloc, grow_limited_realloc,
+                                                grow_limited_free};
+
+TEST(listing_truncated_by_memory) {
+    const char *dir = ROOT "/big";
+    char p[CORE_PATH_MAX];
+    for (int i = 0; i < 100; i++) {
+        snprintf(p, sizeof p, "%s/%03d.flac", dir, i);
+        write_file(p, "x", 1);
+    }
+    fs_listing_t *l = fs_list_dir(dir, 0);
+    CHECK_EQ_INT(fs_listing_count(l), 100);
+    CHECK(!fs_listing_truncated(l));
+    fs_listing_free(l);
+    s_grow_limit = 64 * sizeof(fs_entry_t);
+    core_set_allocator(&k_grow_limited);
+    l = fs_list_dir(dir, 0);
+    core_set_allocator(NULL);
+    CHECK(l != NULL);
+    CHECK_EQ_INT(fs_listing_count(l), 64);
+    CHECK(fs_listing_truncated(l));
+    // What it holds is still sorted and usable.
+    for (uint32_t i = 1; l && i < fs_listing_count(l); i++)
+        CHECK(strcmp(fs_listing_get(l, i - 1)->name, fs_listing_get(l, i)->name) < 0);
+    fs_listing_free(l);
 }
 
 // ----------------------------------------------------------------- M3U ----
@@ -499,5 +543,5 @@ static void run_all(void) {
 
 TEST(setup) { run_all(); }
 
-TEST_MAIN(RUN(setup) RUN(list_and_sort) RUN(m3u_read) RUN(m3u_device_paths) RUN(m3u8_save)
-              RUN(m3u8_interrupted_save) RUN(m3u8_large_utf8) RUN(cue_cp1251) RUN(cue_files))
+TEST_MAIN(RUN(setup) RUN(list_and_sort) RUN(listing_truncated_by_memory) RUN(m3u_read) RUN(m3u_device_paths)
+              RUN(m3u8_save) RUN(m3u8_interrupted_save) RUN(m3u8_large_utf8) RUN(cue_cp1251) RUN(cue_files))

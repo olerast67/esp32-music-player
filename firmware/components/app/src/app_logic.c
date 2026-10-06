@@ -102,6 +102,45 @@ void app_dsp_config(const settings_t *s, bool sink_hw_volume, float volume_db, d
     if (out->eq.band_count > DSP_MAX_BANDS) out->eq.band_count = DSP_MAX_BANDS;
 }
 
+// ------------------------------------------------------------ settings file ----
+app_set_action_t app_settings_load_action(app_set_source_t src, int load_rc) {
+    if (load_rc == CORE_OK) return APP_SET_TAKE_FILE;
+    if (load_rc == CORE_ENOTFOUND) return APP_SET_WRITE_RAM;
+    // Any other result: the file may exist. What was read beats the boot defaults; settings
+    // already in RAM (an earlier card read, or edits since) beat a partial read.
+    return src == APP_SET_DEFAULTS ? APP_SET_TAKE_PARTIAL : APP_SET_KEEP_RAM;
+}
+
+app_set_source_t app_settings_source_after(app_set_action_t action) {
+    return (action == APP_SET_TAKE_FILE || action == APP_SET_WRITE_RAM) ? APP_SET_SYNCED : APP_SET_UNREAD;
+}
+
+bool app_settings_may_save(app_set_source_t src) { return src == APP_SET_SYNCED; }
+
+uint32_t app_settings_retry_delay_ms(uint32_t attempt) {
+    uint32_t ms = 2000u;
+    while (attempt-- && ms < APP_SETTINGS_RETRY_MAX_MS) ms *= 2u;
+    return ms < APP_SETTINGS_RETRY_MAX_MS ? ms : APP_SETTINGS_RETRY_MAX_MS;
+}
+
+#define SETTINGS_VALUE_MAX 320  // VALUE_MAX of settings.c
+
+uint32_t app_settings_merge_edits(settings_t *file, const settings_t *base, const settings_t *now) {
+    if (!file || !base || !now) return 0;
+    uint32_t copied = 0;
+    char was[SETTINGS_VALUE_MAX], is[SETTINGS_VALUE_MAX];
+    for (uint32_t i = 0;; i++) {
+        const char *key = settings_key_at(i);
+        if (!key) break;
+        if (strcmp(key, "version") == 0) continue;  // format version, not a setting
+        if (settings_get_string(base, key, was, sizeof was) != CORE_OK ||
+            settings_get_string(now, key, is, sizeof is) != CORE_OK || strcmp(was, is) == 0)
+            continue;
+        if (settings_set_string(file, key, is) == CORE_OK) copied++;
+    }
+    return copied;
+}
+
 // ------------------------------------------------------------------- power ----
 static bool time_ge(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
 
@@ -183,6 +222,14 @@ int app_boost_update(app_boost_t *b, bool playing, uint32_t buffered, uint32_t n
 
 // ------------------------------------------------------------------- scan ----
 bool app_scan_should_wait(bool playing, uint32_t readahead_permille) { return playing && readahead_permille < 500u; }
+
+uint32_t app_scan_pace_step(const app_scan_pace_t *p, bool playing, uint32_t readahead_permille, bool cancel,
+                            uint32_t waited_ms, uint32_t now_ms) {
+    if (!cancel && waited_ms < APP_SCAN_WAIT_MAX_MS && app_scan_should_wait(playing, readahead_permille))
+        return APP_SCAN_WAIT_SLICE_MS;
+    if (waited_ms == 0 && (!p || now_ms - p->last_sleep_ms >= APP_SCAN_YIELD_MS)) return 1;
+    return 0;
+}
 
 // ------------------------------------------------------------------ paths ----
 bool app_path_below(const char *root, const char *path) {

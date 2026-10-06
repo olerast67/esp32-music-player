@@ -3,7 +3,7 @@
 // playlists and CUE sheets. "Play folder" queues the audio files of this folder.
 #include "ui_priv.h"
 
-#define FOLDER_MAX_ENTRIES 2000  // listing limit (RAM); a longer folder gets a note row
+#define FOLDER_MAX_ENTRIES 2000  // listing limit (RAM); a folder cut short gets a note row
 #define FOLDER_PLAY_MAX 1000     // files queued at once: a window around the chosen one
 
 typedef struct {
@@ -12,7 +12,7 @@ typedef struct {
     uint32_t header;  // 1 when the folder has audio files ("Play folder")
     uint32_t audio;
     bool failed;
-    bool truncated;   // the folder has more entries than the listing holds
+    bool truncated;   // the folder has more entries than the listing holds (limit or memory)
     ui_title_t title;
     ui_list_t list;
     lv_obj_t *empty;
@@ -29,7 +29,7 @@ static void load(folder_st_t *st) {
     st->failed = st->l == NULL;
     st->audio = 0;
     uint32_t n = st->l ? fs_listing_count(st->l) : 0;
-    st->truncated = n >= FOLDER_MAX_ENTRIES;  // fs_list_dir stops reading at the limit
+    st->truncated = fs_listing_truncated(st->l);
     for (uint32_t i = 0; i < n; i++) {
         const fs_entry_t *e = fs_listing_get(st->l, i);
         if (e && e->type == FS_ENTRY_AUDIO) st->audio++;
@@ -60,10 +60,11 @@ static void f_fill(void *user, uint32_t index, ui_row_t *row) {
     }
     if (st->truncated && index == st->header + entry_count(st)) {
         // Say that files are missing rather than show an arbitrary part as the whole folder.
+        // The count is the limit, or fewer when memory ran out while reading.
         row->icon = ICON_WARNING;
         row->flags = UI_ROWF_DIM;
         core_strlcpy(row->text, tr(TR_FOLDER_TRUNCATED), sizeof row->text);
-        snprintf(row->value, sizeof row->value, "%u+", (unsigned)FOLDER_MAX_ENTRIES);
+        snprintf(row->value, sizeof row->value, "%u+", (unsigned)entry_count(st));
         return;
     }
     const fs_entry_t *e = entry(st, index);

@@ -23,6 +23,12 @@
 // Resume enables the channel (DMA preloaded with zeros), waits for the DAC to lock
 // (PCM5102A PLL ~5 ms; CS4313x power-up sequence) and only then unmutes. Mute always comes
 // before the clocks stop and the clocks before the unmute: no pops by design.
+//
+// DoP: wherever the DAC would hear PCM silence (zeros preloaded at enable, the auto-clear
+// after a drained tail, the mute ramp before the clocks stop) a DoP stream gets DoP silence
+// instead (wired_dop_silence: the 0x69 idle pattern under alternating 0x05/0xFA markers,
+// continuing the marker sequence of the last frame written), so the DAC never leaves DSD mode
+// with a click. wired_negotiate() still refuses DoP until the CS4313x DoP path is written.
 #include <string.h>
 
 #include "audio_out.h"
@@ -30,6 +36,7 @@
 #include "cs4313x.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#include "esp_attr.h"
 #include "esp_clock_output.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -43,13 +50,16 @@
 
 static const char *TAG = "wired";
 
-// How MCLK reaches the CS4313x (see wired_plan.h). The default routes the I2S0 MCLK itself
-// to CLK_OUT1/GPIO0, which keeps 176.4/192 kHz possible. Build with
-// -DAUDIO_OUT_MCLK_VIA_APLL=1 to let the IDF 6.1 driver route the APLL to the pin instead.
-// Which of the two gives the exact 22.5792/24.576 MHz on the pin must be confirmed with a
-// frequency counter on the first Pro board (see the log line printed at the first open).
-#ifndef AUDIO_OUT_MCLK_VIA_APLL
-#define AUDIO_OUT_MCLK_VIA_APLL 0
+// How MCLK reaches the CS4313x (see wired_plan.h), Kconfig PLAYER_WIRED_MCLK_VIA_APLL ("Music
+// player" menu, idf.py menuconfig, or CONFIG_PLAYER_WIRED_MCLK_VIA_APLL=y in an sdkconfig
+// defaults file). Off (default): the I2S0 MCLK itself goes to CLK_OUT1/GPIO0, which keeps
+// 176.4/192 kHz possible. On: the IDF 6.1 driver routes the APLL to the pin instead. Which of
+// the two gives the exact 22.5792/24.576 MHz on the pin must be confirmed with a frequency
+// counter on the first Pro board (see the log line printed at the first open).
+#ifdef CONFIG_PLAYER_WIRED_MCLK_VIA_APLL
+#define MCLK_VIA_APLL 1
+#else
+#define MCLK_VIA_APLL 0
 #endif
 
 #ifndef CONFIG_PLAYER_WIRED_FIFO_MS
@@ -72,6 +82,7 @@ static const char *TAG = "wired";
 #define FEED_WRITE_TIMEOUT_MS 100    // the DMA frees a buffer every <= 11 ms while running
 #define FEED_QUIT_WAIT_MS 1000
 #define RATE_DRAIN_SLACK_MS 200      // bound of the FIFO drain before a rate change, beyond its length
+#define DOP_CHUNK_FRAMES 64          // even: every chunk of the silence pattern starts on the same marker
 
 typedef struct {
     audio_sink_t sink;
@@ -110,9 +121,13 @@ typedef struct {
     volatile bool feeder_quit;
     volatile uint32_t feed_errors;  // failed DMA writes (logged by the audio task)
     uint32_t feed_errors_logged;
+    uint32_t dop_phase;             // DoP marker of the next frame into the DMA (0: 0x05, 1: 0xFA)
 } wired_t;
 
 static const uint8_t k_zeros[512];
+// DOP_CHUNK_FRAMES + 1 frames of DoP silence starting with marker 0x05: a chunk taken from
+// frame `phase` starts with the right marker (filled at the first wired_sink_create).
+static EXT_RAM_BSS_ATTR int32_t s_dop_silence[(DOP_CHUNK_FRAMES + 1) * 2];
 
 // ------------------------------------------------------------------ helpers ----
 
@@ -210,20 +225,83 @@ static i2s_std_clk_config_t clk_config(const wired_clock_plan_t *p) {
     return c;
 }
 
+// Next piece of silence for the DMA: zeros, or DoP silence that continues the marker
+// sequence. At most max_frames; *frames receives the length.
+static const void *silence_chunk(wired_t *w, uint32_t max_frames, uint32_t *frames) {
+    if (!w->fmt.dop) {
+        uint32_t n = (uint32_t)(sizeof k_zeros / WIRED_FRAME_BYTES);
+        *frames = max_frames < n ? max_frames : n;
+        return k_zeros;
+    }
+    *frames = max_frames < DOP_CHUNK_FRAMES ? max_frames : DOP_CHUNK_FRAMES;
+    return &s_dop_silence[w->dop_phase * 2u];
+}
+
+// The DMA took `frames` frames of silence_chunk(): an odd count flips the DoP marker.
+static void silence_taken(wired_t *w, uint32_t frames) { w->dop_phase ^= frames & 1u; }
+
 // Fill every DMA buffer with silence (the channel must be disabled). After enable the DAC
-// first hears these zeros, then the new audio: no stale samples, no click.
-static void preload_zeros(wired_t *w) {
-    size_t total = (size_t)DMA_TOTAL_FRAMES * WIRED_FRAME_BYTES, done = 0;
+// first hears this silence, then the new audio: no stale samples, no click.
+static void preload_silence(wired_t *w) {
+    uint32_t total = DMA_TOTAL_FRAMES, done = 0;
     while (done < total) {
-        size_t chunk = total - done < sizeof k_zeros ? total - done : sizeof k_zeros;
+        uint32_t n;
+        const void *src = silence_chunk(w, total - done, &n);
         size_t got = 0;
-        if (i2s_channel_preload_data(w->tx, k_zeros, chunk, &got) != ESP_OK || got == 0) break;
-        done += got;
+        if (i2s_channel_preload_data(w->tx, src, (size_t)n * WIRED_FRAME_BYTES, &got) != ESP_OK || got == 0) break;
+        uint32_t frames = (uint32_t)(got / WIRED_FRAME_BYTES);
+        silence_taken(w, frames);
+        done += frames;
+        if (frames < n) break;  // every DMA buffer is full
+    }
+}
+
+// DoP only: queue `frames` frames of DoP silence behind what the DMA holds (blocks while it
+// is full, so this also waits for the audio in front of it to play). The channel runs and
+// the feeder is stopped.
+static void dop_pad(wired_t *w, uint32_t frames) {
+    if (!w->fmt.dop || !w->enabled || !w->plan.sample_rate) return;
+    uint32_t timeout_ms = (uint32_t)((uint64_t)(frames + DMA_TOTAL_FRAMES) * 1000u / w->plan.sample_rate) + 100u;
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    uint32_t done = 0;
+    while (done < frames && esp_timer_get_time() < deadline) {
+        uint32_t n;
+        const void *src = silence_chunk(w, frames - done, &n);
+        size_t written = 0;
+        esp_err_t err = i2s_channel_write(w->tx, src, (size_t)n * WIRED_FRAME_BYTES, &written, timeout_ms);
+        uint32_t got = (uint32_t)(written / WIRED_FRAME_BYTES);
+        if (got) {
+            silence_taken(w, got);
+            dma_level_add(w, got);
+            done += got;
+        }
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) break;
+    }
+}
+
+// Mute before the clocks stop. A DoP stream keeps hearing DoP silence through the whole mute
+// ramp (PCM zeros from the auto-clear would end DSD mode with a click first).
+static void mute_for_stop(wired_t *w) {
+    if (!w->fmt.dop || !w->enabled) {
+        dac_mute(w, true, true);
+        return;
+    }
+    dac_mute(w, true, false);
+    // When the write returns, at most one DMA of silence is still queued: the rest played.
+    dop_pad(w, (uint32_t)((uint64_t)w->plan.sample_rate * MUTE_SETTLE_MS / 1000u) + DMA_TOTAL_FRAMES);
+}
+
+// Let the audio in the DMA play out (pause, clock change). DoP: with DoP silence behind it.
+static void play_out(wired_t *w) {
+    if (w->fmt.dop && w->enabled) {
+        dop_pad(w, DMA_TOTAL_FRAMES);
+    } else {
+        drain_dma(w);
     }
 }
 
 static int channel_enable(wired_t *w) {
-    preload_zeros(w);
+    preload_silence(w);
     esp_err_t err = i2s_channel_enable(w->tx);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S enable: %s", esp_err_to_name(err));
@@ -337,7 +415,7 @@ static int output_up(wired_t *w) {
 // Mute, DAC PCM path down (CS4313x: MCLK_INT to RCO), clocks off.
 static void output_down(wired_t *w) {
     if (!w->enabled) return;
-    dac_mute(w, true, true);
+    mute_for_stop(w);
     if (w->cs && cs4313x_running(w->cs)) {
         int rc = cs4313x_stop(w->cs);
         if (rc) ESP_LOGW(TAG, "DAC stop: %s", core_err_name(rc));
@@ -365,6 +443,7 @@ static void feeder_task(void *arg) {
                                               FEED_WRITE_TIMEOUT_MS);
             uint32_t done = (uint32_t)(written / WIRED_FRAME_BYTES);
             if (done) {
+                if (w->fmt.dop) w->dop_phase = wired_dop_phase_after(span[(size_t)(done - 1) * 2u]);
                 wired_fifo_consume(&w->fifo, done);
                 dma_level_add(w, done);
             }
@@ -421,8 +500,10 @@ static int wired_negotiate_op(audio_sink_t *s, const audio_format_t *src, audio_
     return wired_negotiate(w->dac, w->board->audio.max_sample_rate, w->route, src, out);
 }
 
-static int first_start(wired_t *w, const wired_clock_plan_t *plan) {
+// dop: the new stream is DoP (the silence preloaded at enable must be of its kind).
+static int first_start(wired_t *w, const wired_clock_plan_t *plan, bool dop) {
     gpio_setup(w);
+    w->fmt.dop = dop;
     int rc;
     if (w->cs) {
         // Needs no MCLK: reset, identify, static setup with the output powered down.
@@ -445,14 +526,15 @@ static int first_start(wired_t *w, const wired_clock_plan_t *plan) {
 }
 
 // The feeder is stopped (wired_open); the FIFO was drained through it before.
-static int rate_change(wired_t *w, const wired_clock_plan_t *plan) {
+static int rate_change(wired_t *w, const wired_clock_plan_t *plan, bool dop) {
     uint32_t left = wired_fifo_level(&w->fifo);
     if (left) ESP_LOGW(TAG, "rate change drops %u queued frames", (unsigned)left);
     wired_fifo_reset(&w->fifo);
-    // The tail in the DMA plays (auto-clear sends zeros after it), then mute, DAC to RCO,
-    // clocks off.
-    drain_dma(w);
+    // The tail in the DMA plays (auto-clear sends zeros after it; DoP: DoP silence), then
+    // mute, DAC to RCO, clocks off.
+    play_out(w);
     output_down(w);
+    w->fmt.dop = dop;  // from here on the silence is that of the new stream
     i2s_std_clk_config_t clk = clk_config(plan);
     esp_err_t err = i2s_channel_reconfig_std_clock(w->tx, &clk);
     if (err != ESP_OK) {
@@ -492,7 +574,7 @@ static int wired_open(audio_sink_t *s, const audio_format_t *fmt) {
     if (same) {
         w->fmt = *fmt;  // same clocks (bit depth may differ, the slot is 32 bits anyway)
     } else {
-        rc = w->tx ? rate_change(w, &plan) : first_start(w, &plan);
+        rc = w->tx ? rate_change(w, &plan, fmt->dop) : first_start(w, &plan, fmt->dop);
         if (rc) {
             ESP_LOGE(TAG, "open %u Hz failed: %s", (unsigned)fmt->sample_rate, core_err_name(rc));
             feed_release(w);
@@ -517,7 +599,10 @@ static int32_t write_direct(wired_t *w, const int32_t *pcm, uint32_t frames, uin
         return CORE_EIO;
     }
     uint32_t done = (uint32_t)(written / WIRED_FRAME_BYTES);
-    if (done) dma_level_add(w, done);
+    if (done) {
+        if (w->fmt.dop) w->dop_phase = wired_dop_phase_after(pcm[(size_t)(done - 1) * 2u]);
+        dma_level_add(w, done);
+    }
     return (int32_t)done;
 }
 
@@ -561,7 +646,7 @@ static void wired_pause(audio_sink_t *s, bool paused) {
         if (w->enabled) {
             // Nothing is dropped: the FIFO keeps its audio, what sits in the DMA plays out,
             // then mute and clocks off (the CPU may light-sleep from here on).
-            drain_dma(w);
+            play_out(w);
             output_down(w);
             w->suspended = true;
         }
@@ -582,8 +667,9 @@ static void wired_flush(audio_sink_t *s) {
     wired_fifo_reset(&w->fifo);
     if (w->enabled) {
         bool was_muted = w->muted;
-        dac_mute(w, true, true);
-        // Disable, overwrite every DMA buffer with zeros, enable: the queued audio is gone.
+        mute_for_stop(w);  // the queued audio plays during the ramp (DoP: then DoP silence)
+        // Disable, overwrite every DMA buffer with silence (DoP: DoP silence), enable: the
+        // queued audio is gone.
         // MCLK keeps running while the channel is disabled for this moment (i2s_common.h), so
         // the CS4313x stays up.
         if (i2s_channel_disable(w->tx) == ESP_OK) {
@@ -698,9 +784,13 @@ audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_hand
     // Internal RAM: the feeder and the audio task share it (spinlock, flags).
     wired_t *w = (wired_t *)heap_caps_calloc(1, sizeof *w, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!w) return NULL;
+    if (!s_dop_silence[0]) {
+        uint32_t phase = 0;
+        wired_dop_silence(s_dop_silence, DOP_CHUNK_FRAMES + 1, &phase);
+    }
     w->board = board;
     w->dac = dac;
-    w->route = !cs ? WIRED_MCLK_ROUTE_NONE : AUDIO_OUT_MCLK_VIA_APLL ? WIRED_MCLK_ROUTE_APLL : WIRED_MCLK_ROUTE_I2S0;
+    w->route = !cs ? WIRED_MCLK_ROUTE_NONE : MCLK_VIA_APLL ? WIRED_MCLK_ROUTE_APLL : WIRED_MCLK_ROUTE_I2S0;
     w->muted = true;
     w->vol_code = 0x78;  // -60 dB until the player sets a volume (CS4313x reset default)
     portMUX_INITIALIZE(&w->lvl_mux);

@@ -681,6 +681,7 @@ void ui_on_event(const core_event_t *ev) {
         // before hiding the system screens builds them again.
         U.lib_gen++;
         ui_library_revalidate();
+        ui_cover_reset();  // the picture and a decode in flight may belong to the old card
         if (ev->a) {
             ui_system_hide(UI_SYS_NO_CARD);
             ui_system_hide(UI_SYS_CARD_ERROR);
@@ -713,6 +714,9 @@ void ui_on_event(const core_event_t *ev) {
         break;
     case EV_TOAST:
         ui_toast(ev->text);
+        break;
+    case EV_COVER_READY:
+        ui_cover_ready(ev);  // before the screens: Now Playing shows what the cache holds
         break;
     default:
         break;

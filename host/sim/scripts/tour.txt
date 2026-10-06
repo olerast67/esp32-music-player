@@ -1,6 +1,8 @@
-# UI tour: renders docs/screenshots/*.png at 2x (640x480).
-#   host/build/player_sim host/sim/scripts/tour.txt docs/screenshots
-# or: cmake --build host/build --target screenshots
+# UI tour: renders docs/screenshots/*.png at 2x (640x480). Render into the build directory,
+# look at the pictures and copy the ones that changed on purpose (host/sim/README.md):
+#   C:/builds/emp/host/player_sim host/sim/scripts/tour.txt C:/builds/emp/shots
+# or straight into docs/screenshots: cmake --build C:/builds/emp/host --target screenshots
+# Covers arrive in the background (FAKE_COVER_DECODE_MS): wait before a shot of Now Playing.
 scale 2
 wait 1200
 

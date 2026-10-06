@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // player_sim: run a UI script headless and write screenshots.
 //   player_sim <script.txt> [out_dir] [--scale N] [--verbose]
-// Example (from the repository root):
-//   host/build/player_sim host/sim/scripts/tour.txt docs/screenshots
+// Example (from the repository root; the output directory must exist):
+//   C:/builds/emp/host/player_sim host/sim/scripts/tour.txt C:/builds/emp/shots
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

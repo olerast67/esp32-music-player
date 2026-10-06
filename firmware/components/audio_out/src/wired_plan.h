@@ -79,6 +79,20 @@ void wired_format_khz(uint32_t rate, char *out, size_t out_size);
 uint8_t cs4313x_volume_code(float db);
 float cs4313x_volume_db(uint8_t code);
 
+// DoP silence: the DSD idle pattern 0x69 in both payload bytes under the DoP marker, which
+// alternates 0x05 / 0xFA from frame to frame. In the Q31 slots of the core's DoP frames
+// (core/audio.h, dec_dsd.c): marker << 24 | 0x69 << 16 | 0x69 << 8, the same word in both
+// channels. A DoP DAC stays in DSD mode on it; PCM zeros would switch it to PCM and back,
+// which clicks.
+#define WIRED_DOP_MARKER_A 0x05u
+#define WIRED_DOP_MARKER_B 0xFAu
+#define WIRED_DSD_IDLE 0x69u
+// Stereo frames of DoP silence. *phase is the marker of the next frame (0: 0x05, 1: 0xFA)
+// and is advanced past the n frames written.
+void wired_dop_silence(int32_t *frames, uint32_t n, uint32_t *phase);
+// Phase (as above) of the frame after a DoP frame whose left word is `word`.
+uint32_t wired_dop_phase_after(int32_t word);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fake platform for the UI simulator and UI tests: a demo music library, a player
 // that "plays" against a fake clock, Bluetooth/Wi-Fi/battery/storage stubs and a
-// generated cover art. Implements the public core APIs the UI calls (player.h,
-// library.h, fsbrowse.h, playlist.h) and the ui_model_t table.
+// generated cover art, decoded "in the background" like on the device (load_cover
+// returns false at first and EV_COVER_READY follows FAKE_COVER_DECODE_MS later).
+// Implements the public core APIs the UI calls (player.h, library.h, fsbrowse.h,
+// playlist.h) and the ui_model_t table.
 // Everything is deterministic so screenshots are reproducible.
 #pragma once
 
@@ -19,6 +21,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define FAKE_COVER_DECODE_MS 150  // time of one background cover decode on the fake clock
 
 // ---- lifecycle and clock ------------------------------------------------------------
 void fake_init(void);                // demo data, settings defaults, player, library
@@ -37,6 +41,8 @@ bool fake_power_off_requested(void);
 uint32_t fake_settings_saves(void);        // number of settings_changed() calls
 uint8_t fake_backlight(void);
 uint32_t fake_cover_loads(void);           // load_cover() calls so far
+uint32_t fake_cover_decodes(void);         // background decodes so far (one EV_COVER_READY each)
+uint32_t fake_find_path_calls(void);       // library_find_path() calls so far
 
 // ---- demo catalogue (fake_data.c) ---------------------------------------------------------
 typedef struct {

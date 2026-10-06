@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable decisions of the app component, kept free of ESP-IDF so they are tested on the
 // PC (test_host/): firmware version tags and image header checks, the DSP configuration
-// built from the settings, power policies (low battery, auto power-off, CPU boost), scan
-// pacing, path checks for files the UI asks to read.
+// built from the settings, the settings file policy (load errors, retries), power policies
+// (low battery, auto power-off, CPU boost), scan pacing, path checks for files the UI asks
+// to read.
 #pragma once
 
 #include <stdbool.h>
@@ -80,6 +81,36 @@ const char *app_image_result_text(app_img_result_t r);  // English, for the log 
 // itself, so out_bits is 32 (no DSP dither) for every sink.
 void app_dsp_config(const settings_t *s, bool sink_hw_volume, float volume_db, dsp_config_t *out);
 
+// ------------------------------------------------------------ settings file ----
+// Where the settings in RAM come from. settings_load() runs at every mount and, while the
+// file exists but cannot be read (CORE_EIO: card error, no free file handle), again every
+// few seconds. Until one load succeeded the file is never saved over: it may hold settings
+// RAM does not know.
+typedef enum {
+    APP_SET_DEFAULTS = 0,   // no card read yet in this power cycle (boot defaults)
+    APP_SET_SYNCED,         // read from the card or written there: saves may replace the file
+    APP_SET_UNREAD,         // the file exists but could not be read: never save over it
+} app_set_source_t;
+
+typedef enum {
+    APP_SET_TAKE_FILE = 0,  // CORE_OK: use the file, plus the edits made while it was unread
+    APP_SET_WRITE_RAM,      // CORE_ENOTFOUND (first boot of this card): write what RAM holds
+    APP_SET_TAKE_PARTIAL,   // read error, RAM holds only defaults: use what was read, retry later
+    APP_SET_KEEP_RAM,       // read error: keep RAM as it is, retry later
+} app_set_action_t;
+
+app_set_action_t app_settings_load_action(app_set_source_t src, int load_rc);
+app_set_source_t app_settings_source_after(app_set_action_t action);
+bool app_settings_may_save(app_set_source_t src);
+// Delay before load retry number `attempt` (0, 1, ...) while the file is unreadable: 2 s,
+// doubling, at most APP_SETTINGS_RETRY_MAX_MS.
+#define APP_SETTINGS_RETRY_MAX_MS 60000u
+uint32_t app_settings_retry_delay_ms(uint32_t attempt);
+// The file became readable after edits were made to RAM: copy into `file` every key whose
+// value differs between `base` (RAM when the file turned out unreadable) and `now` (RAM since).
+// Returns the number of keys copied.
+uint32_t app_settings_merge_edits(settings_t *file, const settings_t *base, const settings_t *now);
+
 // ------------------------------------------------------------------- power ----
 #define APP_BATT_OFF_PERCENT 3u
 #define APP_BATT_OFF_VOLTS 3.40f
@@ -137,6 +168,22 @@ int app_boost_update(app_boost_t *b, bool playing, uint32_t buffered_frames, uin
 // ------------------------------------------------------------------- scan ----
 // The library scan waits while music plays and the readahead buffer is below half full.
 bool app_scan_should_wait(bool playing, uint32_t readahead_permille);
+
+#define APP_SCAN_WAIT_SLICE_MS 50u    // sleep while the audio buffer is low
+#define APP_SCAN_WAIT_MAX_MS 30000u   // a stalled card never blocks the scan for ever
+#define APP_SCAN_YIELD_MS 5u          // longest stretch without a sleep
+
+typedef struct {
+    uint32_t last_sleep_ms;  // set by the caller after every sleep (and when a scan starts)
+} app_scan_pace_t;
+
+// One step of the scan throttle: how long to sleep now (0 = go on). APP_SCAN_WAIT_SLICE_MS
+// while music plays and the buffer is low (not after cancel, at most APP_SCAN_WAIT_MAX_MS
+// per call: waited_ms counts what this call slept already); otherwise 1 ms when this call
+// has not slept yet and the last sleep is APP_SCAN_YIELD_MS or more ago, so a CPU-bound
+// stretch (the index sort) lets the idle task run.
+uint32_t app_scan_pace_step(const app_scan_pace_t *p, bool playing, uint32_t readahead_permille, bool cancel,
+                            uint32_t waited_ms, uint32_t now_ms);
 
 // ------------------------------------------------------------------ paths ----
 // True when path is absolute below root ("/sdcard/..."), without "." or ".." components

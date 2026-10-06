@@ -3,13 +3,19 @@
 // incremental rescans on request. Progress goes to the UI and the web API as
 // EV_SCAN_PROGRESS (at most 4 per second) and EV_SCAN_DONE.
 //
-// Pacing: between files the library calls scan_throttle(), which sleeps while music plays
-// and the readahead ring of the current track is below half full, so indexing never takes
-// card bandwidth the decoder needs.
+// Pacing: between files, and every ~5 ms of CPU work (the sorts that finish a scan), the
+// library calls scan_throttle(). It sleeps while music plays and the readahead ring of the
+// current track is below half full, so indexing never takes card bandwidth the decoder needs,
+// and otherwise sleeps one tick when its last sleep is APP_SCAN_YIELD_MS ago: the task runs
+// above IDLE0, which must get the CPU now and then for the task watchdog.
 //
 // Lifetime: the task holds s_scan.run_lock for the whole scan, and takes the library
-// pointer only under it. app_on_storage_detach() unpublishes the library, cancels and then
-// takes the lock, so the library is never closed under a running scan.
+// pointer only under it (and records it in s_scan.holding). app_on_storage_detach()
+// unpublishes the library, cancels and then takes the lock. When the scan does not stop in
+// time, the teardown hands the library over (scan_adopt_library) and the scan task closes it
+// when library_scan() returns; until then storage.c mounts no card (scan_close_pending), so
+// the late close never touches the files of a new mount. The library is never closed under
+// a running scan.
 #include <string.h>
 
 #include "app_logic.h"
@@ -27,8 +33,6 @@ static const char *TAG = "scan";
 #define SCAN_PRIO 1
 #define SCAN_CORE 0
 #define SCAN_PROGRESS_MS 250u
-#define SCAN_THROTTLE_SLICE_MS 50u
-#define SCAN_THROTTLE_MAX_MS 30000u  // a stalled card never blocks the scan for ever
 
 #define REQ_INCREMENTAL (1u << 0)
 #define REQ_FULL (1u << 1)
@@ -36,18 +40,26 @@ static const char *TAG = "scan";
 static struct {
     TaskHandle_t task;
     SemaphoreHandle_t run_lock;
+    portMUX_TYPE mux;               // holding and orphan
+    library_t *holding;             // the library the running scan works on
+    library_t *orphan;              // handed over by a teardown that timed out: closed by the scan task
     volatile bool running;
     volatile bool cancel;
     uint32_t last_progress_ms;
-} s_scan;
+    app_scan_pace_t pace;
+} s_scan = {.mux = portMUX_INITIALIZER_UNLOCKED};
 
 void scan_throttle(void *user) {
     (void)user;
     uint32_t waited = 0;
-    while (!s_scan.cancel && waited < SCAN_THROTTLE_MAX_MS &&
-           app_scan_should_wait(g_app_playing, readahead_level_permille())) {
-        vTaskDelay(pdMS_TO_TICKS(SCAN_THROTTLE_SLICE_MS));
-        waited += SCAN_THROTTLE_SLICE_MS;
+    for (;;) {
+        uint32_t ms = app_scan_pace_step(&s_scan.pace, g_app_playing, readahead_level_permille(), s_scan.cancel,
+                                         waited, app_now_ms());
+        if (!ms) return;
+        TickType_t ticks = pdMS_TO_TICKS(ms);
+        vTaskDelay(ticks ? ticks : 1);
+        s_scan.pace.last_sleep_ms = app_now_ms();
+        waited += ms;
     }
 }
 
@@ -68,7 +80,10 @@ static void scan_task(void *arg) {
         xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
         if (!(bits & (REQ_INCREMENTAL | REQ_FULL))) continue;
         xSemaphoreTake(s_scan.run_lock, portMAX_DELAY);
+        taskENTER_CRITICAL(&s_scan.mux);
         library_t *lib = app_library();
+        s_scan.holding = lib;
+        taskEXIT_CRITICAL(&s_scan.mux);
         if (!lib) {
             xSemaphoreGive(s_scan.run_lock);
             continue;
@@ -77,14 +92,28 @@ static void scan_task(void *arg) {
         s_scan.cancel = false;
         s_scan.running = true;
         s_scan.last_progress_ms = 0;
+        s_scan.pace.last_sleep_ms = app_now_ms();
         uint32_t t0 = app_now_ms();
         ESP_LOGI(TAG, "%s scan started", full ? "full" : "incremental");
         core_event_post_simple(EV_SCAN_PROGRESS, 0, 0);
         int rc = library_scan(lib, full, progress_cb, NULL);
         uint32_t tracks = library_track_count(lib);
+        taskENTER_CRITICAL(&s_scan.mux);
+        library_t *orphan = s_scan.orphan;
+        s_scan.holding = NULL;
+        taskEXIT_CRITICAL(&s_scan.mux);
         s_scan.running = false;
         bool cancelled = s_scan.cancel;
+        if (orphan) {
+            library_close(orphan);  // the session is gone: nobody else has the pointer
+            taskENTER_CRITICAL(&s_scan.mux);
+            s_scan.orphan = NULL;  // only now may storage.c mount a card again
+            taskEXIT_CRITICAL(&s_scan.mux);
+            ESP_LOGW(TAG, "library of the old session closed after its scan stopped (%u s)",
+                     (unsigned)((app_now_ms() - t0) / 1000));
+        }
         xSemaphoreGive(s_scan.run_lock);
+        if (orphan) continue;
         ESP_LOGI(TAG, "scan %s: %s, %u tracks, %u s", cancelled ? "cancelled" : "done", core_err_name(rc),
                  (unsigned)tracks, (unsigned)((app_now_ms() - t0) / 1000));
         core_event_post_simple(EV_SCAN_DONE, (int32_t)tracks, 0);
@@ -114,14 +143,34 @@ void scan_request(bool full) {
     xTaskNotify(s_scan.task, full ? REQ_FULL : REQ_INCREMENTAL, eSetBits);
 }
 
-void scan_cancel_and_wait(uint32_t timeout_ms) {
-    if (!s_scan.run_lock) return;
+bool scan_cancel_and_wait(uint32_t timeout_ms) {
+    if (!s_scan.run_lock) return true;
     s_scan.cancel = true;
     if (xSemaphoreTake(s_scan.run_lock, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
         xSemaphoreGive(s_scan.run_lock);
-    } else {
-        ESP_LOGE(TAG, "scan did not stop in %u ms", (unsigned)timeout_ms);
+        return true;
     }
+    ESP_LOGE(TAG, "scan did not stop in %u ms", (unsigned)timeout_ms);
+    return false;
+}
+
+bool scan_adopt_library(library_t *lib) {
+    if (!lib) return false;
+    bool adopted = false;
+    taskENTER_CRITICAL(&s_scan.mux);
+    if (s_scan.holding == lib) {
+        s_scan.orphan = lib;
+        adopted = true;
+    }
+    taskEXIT_CRITICAL(&s_scan.mux);
+    return adopted;
+}
+
+bool scan_close_pending(void) {
+    taskENTER_CRITICAL(&s_scan.mux);
+    bool pending = s_scan.orphan != NULL;
+    taskEXIT_CRITICAL(&s_scan.mux);
+    return pending;
 }
 
 bool scan_running(void) { return s_scan.running; }

@@ -23,10 +23,22 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/COPYRIGHT.html
 LVGL (Light and Versatile Graphics Library)
 Copyright (c) 2025 LVGL Kft
 Licensed under the MIT License (LICENSES/MIT.txt).
-The firmware enables the TJpgDec JPEG decoder bundled with LVGL:
-TJpgDec, Copyright (C) ChaN (http://elm-chan.org/fsw/tjpgd/), free software
-with no restriction on use; redistributions of source code must retain the
-copyright notice.
+LVGL bundles ChaN's TJpgDec (off in this firmware: CONFIG_LV_USE_TJPGD=n);
+its notice is in the TJpgDec section below.
+
+-------------------------------------------------------------------------------
+TJpgDec - Tiny JPEG Decompressor R0.03 (http://elm-chan.org/fsw/tjpgd/)
+Decodes the album art. The copy in firmware/components/app/third_party/tjpgd
+comes from LVGL 9.6 (src/libs/tjpgd); LVGL's own copy, built only when
+CONFIG_LV_USE_TJPGD is set, carries the same notice.
+License text: LICENSES/LicenseRef-TJpgDec.txt.
+
+Copyright (C) 2021, ChaN, all right reserved.
+
+* The TJpgDec module is a free software and there is NO WARRANTY.
+* No restriction on use. You can use, modify and redistribute it for
+  personal, non-profit or commercial products UNDER YOUR RESPONSIBILITY.
+* Redistributions of source code must retain the above copyright notice.
 
 -------------------------------------------------------------------------------
 dr_flac, Copyright 2023 David Reid

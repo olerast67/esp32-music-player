@@ -343,8 +343,12 @@ int library_get_track(library_t *lib, lib_id_t track_id, lib_track_t *out) {
     return CORE_OK;
 }
 
+static uint32_t s_find_path_calls;
+uint32_t fake_find_path_calls(void) { return s_find_path_calls; }
+
 lib_id_t library_find_path(library_t *lib, const char *path) {
     (void)lib;
+    s_find_path_calls++;  // on the device each lookup reads index blocks from the card
     return fake_track_by_path(path);
 }
 
@@ -390,6 +394,7 @@ void fake_fs_add_file(const char *path) {
 struct fs_listing {
     uint32_t n;
     fs_entry_t *e;
+    bool truncated;
 };
 
 static bool ext_is(const char *name, const char *ext) { return core_str_ends_with_ci(name, ext); }
@@ -428,7 +433,10 @@ static void consider(fs_listing_t *l, uint32_t max, const char *dir, size_t dlen
     }
     for (uint32_t i = 0; i < l->n; i++)
         if (l->e[i].type == e.type && strcmp(l->e[i].name, e.name) == 0) return;
-    if (l->n < max) l->e[l->n++] = e;
+    if (l->n < max)
+        l->e[l->n++] = e;
+    else
+        l->truncated = true;
 }
 
 fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries) {
@@ -468,6 +476,8 @@ fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries) {
 }
 
 uint32_t fs_listing_count(const fs_listing_t *l) { return l ? l->n : 0; }
+
+bool fs_listing_truncated(const fs_listing_t *l) { return l && l->truncated; }
 
 const fs_entry_t *fs_listing_get(const fs_listing_t *l, uint32_t index) {
     return (l && index < l->n) ? &l->e[index] : NULL;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // ui_model_t for the simulator: settings in RAM, fake Bluetooth/Wi-Fi/battery/storage,
-// generated cover art and a few text files (licenses, AutoEQ profiles).
+// generated cover art with a background "decode" (load_cover never blocks, EV_COVER_READY
+// follows) and a few text files (licenses, AutoEQ profiles).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,13 @@
 #include "fake.h"
 
 #define BT_MAX 8
+
+typedef struct {
+    char path[CORE_PATH_MAX];
+    uint64_t offset;
+    uint32_t size;
+    uint16_t side;
+} fake_cover_req_t;
 
 typedef struct {
     uint32_t now;
@@ -35,6 +43,13 @@ typedef struct {
     // mode switch
     uint32_t mode_at;
     output_mode_t mode_target;
+    // cover art: one decoded picture and one queued request, like the device
+    struct {
+        fake_cover_req_t done, want;
+        bool done_valid, done_ok, want_valid;
+        uint32_t due;
+        uint32_t calls, decodes;
+    } cover;
 } fake_t;
 
 static fake_t F;
@@ -286,13 +301,10 @@ static uint16_t rgb565(uint32_t r, uint32_t g, uint32_t b) {
 
 static uint32_t mix(uint32_t a, uint32_t b, uint32_t t, uint32_t max) { return (a * (max - t) + b * t) / max; }
 
-static uint32_t s_cover_loads;
-uint32_t fake_cover_loads(void) { return s_cover_loads; }
+uint32_t fake_cover_loads(void) { return F.cover.calls; }
+uint32_t fake_cover_decodes(void) { return F.cover.decodes; }
 
-static bool m_load_cover(const char *path, uint64_t offset, uint32_t size, uint16_t *out, uint16_t side) {
-    (void)size;
-    s_cover_loads++;  // on the device each call reads and decodes a JPEG
-    if (!path || !out || side == 0 || offset == 0) return false;
+static void draw_cover(const char *path, uint16_t *out, uint16_t side) {
     char dir[CORE_PATH_MAX];
     core_path_dirname(path, dir, sizeof dir);
     uint32_t h = 2166136261u;
@@ -340,7 +352,45 @@ static bool m_load_cover(const char *path, uint64_t offset, uint32_t size, uint1
             out[y * side + x] = rgb565(R, G, B);
         }
     }
-    return true;
+}
+
+static bool cover_req_eq(const fake_cover_req_t *a, const fake_cover_req_t *b) {
+    return a->offset == b->offset && a->size == b->size && a->side == b->side && strcmp(a->path, b->path) == 0;
+}
+
+// The ui_model.h contract: never blocks. A picture decoded for exactly this request is
+// copied out; anything else (also a known "no usable picture") queues a decode, the newest
+// request replacing an older one, and fake_advance finishes it with EV_COVER_READY. So a UI
+// that asks again after a = 0 keeps the fake decoding, which the tests can see.
+static bool m_load_cover(const char *path, uint64_t offset, uint32_t size, uint16_t *out, uint16_t side) {
+    F.cover.calls++;
+    if (!path || !*path || !out || side == 0) return false;
+    fake_cover_req_t r;
+    memset(&r, 0, sizeof r);
+    core_strlcpy(r.path, path, sizeof r.path);
+    r.offset = offset;
+    r.size = size;
+    r.side = side;
+    if (F.cover.done_valid && F.cover.done_ok && cover_req_eq(&r, &F.cover.done)) {
+        draw_cover(path, out, side);  // the device copies its decoded picture
+        return true;
+    }
+    if (!F.cover.want_valid || !cover_req_eq(&r, &F.cover.want)) {
+        F.cover.want = r;
+        F.cover.want_valid = true;
+        F.cover.due = F.now + FAKE_COVER_DECODE_MS;
+    }
+    return false;
+}
+
+static void cover_advance(void) {
+    if (!F.cover.want_valid || (int32_t)(F.now - F.cover.due) < 0) return;
+    F.cover.want_valid = false;
+    F.cover.done = F.cover.want;
+    F.cover.done_valid = true;
+    F.cover.done_ok = F.cover.done.offset != 0;  // the demo albums have embedded pictures only
+    F.cover.decodes++;
+    core_event_post_text(EV_COVER_READY, F.cover.done_ok ? 1 : 0, core_path_basename(F.cover.done.path));
 }
 
 static const ui_model_t k_model = {
@@ -436,6 +486,7 @@ void fake_init(void) {
 void fake_advance(uint32_t ms) {
     F.now += ms;
     fake_player_advance(ms);
+    cover_advance();
     if (F.mode_at && (int32_t)(F.now - F.mode_at) >= 0) {
         F.mode_at = 0;
         apply_mode(F.mode_target);

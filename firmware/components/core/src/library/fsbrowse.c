@@ -20,6 +20,7 @@ struct fs_listing {
     uint32_t count;
     uint32_t cap;
     uint32_t dir_count;
+    bool truncated;  // entries were dropped (max_entries or out of memory)
 };
 
 static int entry_cmp(const void *pa, const void *pb) {
@@ -72,7 +73,6 @@ fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries) {
         return NULL;
     }
     lfs_dirent_t de;
-    bool truncated = false;
     char full[CORE_PATH_MAX];
     while (lfs_readdir(d, &de)) {
         if (de.name[0] == '.') continue;  // hidden files, "._" resource forks
@@ -97,8 +97,8 @@ fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries) {
             size = have_stat ? (uint32_t)CORE_MIN(st.size, (uint64_t)UINT32_MAX) : 0;
         }
         if (l->count >= max_entries || !grow(l, max_entries)) {
-            truncated = true;
-            break;
+            l->truncated = true;
+            break;  // the entries read so far are still listed
         }
         fs_entry_t *e = &l->entries[l->count++];
         e->type = type;
@@ -106,13 +106,17 @@ fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries) {
         core_strlcpy(e->name, de.name, sizeof e->name);
     }
     lfs_closedir(d);
-    if (truncated) CORE_LOGW(TAG, "%s: more than %u entries, list truncated", path, (unsigned)l->count);
+    if (l->truncated)
+        CORE_LOGW(TAG, "%s: list truncated after %u entries (%s)", path, (unsigned)l->count,
+                  l->count >= max_entries ? "limit" : "out of memory");
     if (l->count > 1) qsort(l->entries, l->count, sizeof *l->entries, entry_cmp);
     while (l->dir_count < l->count && l->entries[l->dir_count].type == FS_ENTRY_DIR) l->dir_count++;
     return l;
 }
 
 uint32_t fs_listing_count(const fs_listing_t *l) { return l ? l->count : 0; }
+
+bool fs_listing_truncated(const fs_listing_t *l) { return l && l->truncated; }
 
 const fs_entry_t *fs_listing_get(const fs_listing_t *l, uint32_t index) {
     return (l && index < l->count) ? &l->entries[index] : NULL;

@@ -23,6 +23,9 @@ typedef struct fs_listing fs_listing_t;
 // Read and sort a directory. Returns NULL on error. Limit protects RAM on huge folders.
 fs_listing_t *fs_list_dir(const char *path, uint32_t max_entries);
 uint32_t fs_listing_count(const fs_listing_t *l);
+// True when the directory has entries the listing left out: more than max_entries, or
+// memory ran out while reading. The listing holds the first entries read, sorted.
+bool fs_listing_truncated(const fs_listing_t *l);
 const fs_entry_t *fs_listing_get(const fs_listing_t *l, uint32_t index);
 uint32_t fs_listing_find_letter(const fs_listing_t *l, uint32_t letter);
 // Paths of all audio files in this directory (not recursive) in display order.

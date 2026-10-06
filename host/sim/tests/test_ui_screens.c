@@ -62,6 +62,24 @@ static const char *find_label(const char *prefix) {
     return t;
 }
 
+// Visible images under o: on Now Playing that is the cover (the placeholder is a label).
+static int count_images(lv_obj_t *o) {
+    if (!o || lv_obj_is_hidden(o)) return 0;
+    int n = lv_obj_check_type(o, &lv_image_class) ? 1 : 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) n += count_images(lv_obj_get_child(o, (int32_t)i));
+    return n;
+}
+
+static bool cover_shown(void) {
+    ui_screen_t *top = ui_top();
+    return top && top->root && count_images(top->root) > 0;
+}
+
+static void play_album(const fake_album_t *a) {
+    lib_id_t ids[2] = {a->first_track, a->first_track + 1};
+    player_cmd_play_tracks(fake_player_instance(), ids, a->track_count > 1 ? 2 : 1, 0, false);
+}
+
 TEST(every_screen_opens) {
     static const char *const names[] = {
         "home",   "now_playing", "music",       "artists", "albums",     "tracks",  "genres",   "recent",
@@ -577,8 +595,8 @@ TEST(cover_waits_for_a_lit_screen) {
     s->screen_timeout_s = 1;
     sim_step(1500);
     CHECK(!ui_screen_is_on());
-    uint32_t loads = fake_cover_loads();
-    // Track changes in a pocket: nothing is decoded for a dark screen.
+    uint32_t loads = fake_cover_loads(), decodes = fake_cover_decodes();
+    // Track changes in a pocket: nothing is asked for a dark screen.
     key(UI_IN_NEXT);
     key(UI_IN_NEXT);
     key(UI_IN_PREV);
@@ -589,18 +607,163 @@ TEST(cover_waits_for_a_lit_screen) {
     for (uint32_t i = 0; i < fake_album_count() && album == UINT32_MAX; i++)
         if (fake_album(i)->has_cover && strcmp(fake_album(i)->title, status().album) != 0) album = i;
     CHECK(album != UINT32_MAX);
-    lib_id_t ids[2] = {fake_album(album)->first_track, fake_album(album)->first_track + 1};
-    player_cmd_play_tracks(fake_player_instance(), ids, 2, 0, false);
+    if (album == UINT32_MAX) return;
+    play_album(fake_album(album));
     sim_step(500);
     CHECK_EQ_INT(fake_cover_loads(), loads);
-    // Waking decodes it once; the next track of the same album reuses it.
+    CHECK_EQ_INT(fake_cover_decodes(), decodes);
+    // Waking asks once, the picture is decoded in the background and taken when
+    // EV_COVER_READY comes; the next track of the same album reuses it.
     s->screen_timeout_s = 0;
     key(UI_IN_WAKE);
     sim_step(600);
-    CHECK_EQ_INT(fake_cover_loads(), loads + 1);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 1);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 2);
+    CHECK(cover_shown());
     key(UI_IN_NEXT);
     sim_step(600);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 2);
+    CHECK(cover_shown());
+    home();
+}
+
+TEST(cover_arrives_in_the_background) {
+    home();
+    char playing[TAG_TEXT_MAX];
+    core_strlcpy(playing, status().album, sizeof playing);
+    const fake_album_t *with = NULL, *without = NULL;
+    for (uint32_t i = 0; i < fake_album_count(); i++) {
+        const fake_album_t *a = fake_album(i);
+        if (a->book || a->track_count < 3 || strcmp(a->title, playing) == 0) continue;
+        if (a->has_cover && !with) with = a;
+        if (!a->has_cover && !without) without = a;
+    }
+    CHECK(with != NULL && without != NULL);
+    if (!with || !without) return;
+    play_album(with);
+    sim_step(50);
+    uint32_t loads = fake_cover_loads(), decodes = fake_cover_decodes();
+    // load_cover does not have it yet: one request and the placeholder.
+    ui_debug_open("now_playing");
+    sim_step(20);
+    CHECK_STR(sim_top_screen(), "now_playing");
     CHECK_EQ_INT(fake_cover_loads(), loads + 1);
+    CHECK(!cover_shown());
+    // The decode ends, EV_COVER_READY names the file and the UI takes the picture.
+    sim_step(FAKE_COVER_DECODE_MS + 50);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 1);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 2);
+    CHECK(cover_shown());
+    // Nothing more is asked while it plays, nor for the next track of the album.
+    sim_step(2000);
+    key(UI_IN_NEXT);
+    sim_step(500);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 2);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 1);
+    CHECK(cover_shown());
+
+    // An album without a usable picture: a = 0 keeps the placeholder, and the UI does not
+    // ask again (the fake would decode it again for every call).
+    play_album(without);
+    sim_step(20);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 3);
+    CHECK(!cover_shown());
+    sim_step(FAKE_COVER_DECODE_MS + 50);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 2);
+    sim_step(3000);
+    key(UI_IN_NEXT);
+    sim_step(500);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 3);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 2);
+    CHECK(!cover_shown());
+    // Opening Now Playing again asks once more (a = 0 also stands for a passing card error);
+    // the same answer ends it again.
+    ui_push(&scr_queue_ops, NULL);
+    sim_step(20);
+    key(UI_IN_BACK);
+    CHECK_STR(sim_top_screen(), "now_playing");
+    CHECK_EQ_INT(fake_cover_loads(), loads + 4);
+    sim_step(FAKE_COVER_DECODE_MS + 2000);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 4);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 3);
+    CHECK(!cover_shown());
+
+    // Back to the first album (the platform kept only the last decode): a new request.
+    // Events about another file change nothing.
+    play_album(with);
+    sim_step(20);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 5);
+    core_event_post_text(EV_COVER_READY, 1, "Some other file.flac");
+    core_event_post_text(EV_COVER_READY, 0, "Some other file.flac");
+    sim_step(20);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 5);
+    CHECK(!cover_shown());
+    // The picture arrives while another screen covers Now Playing: the cache takes it then,
+    // and going back shows it without asking again.
+    ui_push(&scr_queue_ops, NULL);
+    sim_step(FAKE_COVER_DECODE_MS + 50);
+    CHECK_EQ_INT(fake_cover_decodes(), decodes + 4);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 6);
+    key(UI_IN_BACK);
+    CHECK_STR(sim_top_screen(), "now_playing");
+    CHECK(cover_shown());
+    sim_step(1000);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 6);
+    home();
+}
+
+TEST(long_playlist_plays_by_path) {
+    home();
+    // 5 000 entries: queued as paths, without an index lookup per entry.
+    const char *path = "/sdcard/Playlists/Long.m3u8";
+    playlist_t *pl = playlist_new();
+    playlist_entry_t *e = calloc(1, sizeof *e);
+    uint32_t tracks = fake_track_count();
+    CHECK(pl != NULL && e != NULL && tracks > 0);
+    if (!pl || !e || !tracks) {
+        playlist_free(pl);
+        free(e);
+        return;
+    }
+    for (uint32_t i = 0; i < 5000; i++) {
+        const fake_track_t *t = fake_track(i % tracks);
+        memset(e, 0, sizeof *e);
+        core_strlcpy(e->path, t->path, sizeof e->path);
+        core_strlcpy(e->title, t->title, sizeof e->title);
+        core_strlcpy(e->artist, t->artist, sizeof e->artist);
+        playlist_add(pl, e);
+    }
+    free(e);
+    CHECK_EQ_INT(playlist_save_m3u8(pl, path), CORE_OK);
+    playlist_free(pl);
+    uint32_t lookups = fake_find_path_calls();
+    ui_push(&scr_playlist_ops, path);
+    sim_step(20);
+    CHECK_STR(sim_top_screen(), "playlist");
+    rotate(3);  // Play all, Shuffle, entry 1, entry 2
+    key(UI_IN_SELECT);
+    CHECK_STR(sim_top_screen(), "now_playing");
+    CHECK_EQ_INT(fake_find_path_calls(), lookups);
+    player_status_t st = status();
+    CHECK_EQ_INT(st.queue_length, 5000);
+    CHECK_EQ_INT(st.queue_index, 1);
+    CHECK_EQ_INT(st.track_id, LIB_ID_NONE);  // a path entry: the player reads the tags itself
+    CHECK_STR(st.title, fake_track(1 % tracks)->title);
+    queue_item_t qi;
+    CHECK_EQ_INT(player_queue_get(fake_player_instance(), 4321, &qi), CORE_OK);
+    CHECK_EQ_INT(qi.track_id, LIB_ID_NONE);
+    CHECK_STR(qi.path, fake_track(4321 % tracks)->path);
+    // The quick menu finds the library track of the playing entry by its path, once.
+    key(UI_IN_SELECT_LONG);
+    CHECK_STR(sim_top_screen(), "sheet");
+    CHECK_EQ_INT(fake_find_path_calls(), lookups + 1);
+    // Brightness, Shuffle, Repeat, Equalizer, Sleep timer, Add to playlist, Go to artist, Go to album
+    rotate(7);
+    key(UI_IN_SELECT);
+    CHECK_STR(sim_top_screen(), "library");
+    const ui_lib_arg_t *a = ui_top()->st;
+    CHECK_EQ_INT(a->view, LIB_VIEW_ALBUM_TRACKS);
+    CHECK_STR(a->title, fake_album(fake_track(1 % tracks)->album)->title);
     home();
 }
 
@@ -808,12 +971,14 @@ TEST_MAIN({
     RUN(cue_sheet_marks_the_playing_track);
     RUN(card_page_shows_scan_progress);
     RUN(cover_waits_for_a_lit_screen);
+    RUN(cover_arrives_in_the_background);
     RUN(folder_plays_from_selected_file);
     RUN(queue_windows);
     RUN(low_battery_ends_on_usb_power);
     RUN(card_and_usb_events);
     RUN(bluetooth_connect);
     RUN(letter_jump);
+    RUN(long_playlist_plays_by_path);
     RUN(no_leaks_after_navigation);
     RUN(random_input_fuzz);
     RUN(tour_script_runs);

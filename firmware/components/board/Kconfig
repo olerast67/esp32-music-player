@@ -44,6 +44,18 @@ menu "Music player"
             = 300 KiB). Software volume changes on DACs without hardware volume (PCM5102A)
             are heard this much later; pause, seek and hardware volume act at once.
 
+    config PLAYER_WIRED_MCLK_VIA_APLL
+        bool "Wired output: the DAC MCLK pin carries the APLL (CS4313x)"
+        default n
+        help
+            How MCLK reaches a DAC that takes one (the CS43131/CS43198 of Pro; the PCM5102A
+            of Lite takes none and ignores this). Off: the I2S0 MCLK itself goes to
+            CLK_OUT1/GPIO0, which keeps 176.4 and 192 kHz possible. On: the ESP-IDF I2S
+            driver routes the APLL to the pin at twice the I2S MCLK, and 176.4/192 kHz are
+            not available. Which of the two puts exactly 22.5792/24.576 MHz on the pin has to
+            be checked with a frequency counter on the first Pro board; the clocks are logged
+            at the first open ("wired: 44100 Hz: APLL ...").
+
     config PLAYER_SD_DMA_CHUNK_KB
         int "SD card DMA bounce buffer in internal RAM (KiB)"
         default 16

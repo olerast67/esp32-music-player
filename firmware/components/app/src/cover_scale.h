@@ -26,7 +26,7 @@ typedef struct {
     uint32_t *acc;            // band_rows * side * 4 (r, g, b, count)
     uint16_t *col_first, *col_last;  // output columns covered by each source column
     uint16_t *out;            // side * side RGB565, little-endian (native on ESP32 and x86)
-    bool bgr;                 // input bytes are B, G, R (LVGL's TJpgDec build) instead of R, G, B
+    bool bgr;                 // input bytes are B, G, R (as LVGL's TJpgDec writes them) instead of R, G, B
 } cover_scaler_t;
 
 // Bytes of working memory for cover_scaler_init (0 if the sizes are not supported).

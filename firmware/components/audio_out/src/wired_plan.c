@@ -200,3 +200,18 @@ float cs4313x_volume_db(uint8_t code) {
     if (code == CS4313X_VOLUME_MUTE) return -INFINITY;
     return -0.5f * (float)code;
 }
+
+void wired_dop_silence(int32_t *frames, uint32_t n, uint32_t *phase) {
+    uint32_t ph = phase ? (*phase & 1u) : 0u;
+    for (uint32_t i = 0; frames && i < n; i++, ph ^= 1u) {
+        uint32_t marker = ph ? WIRED_DOP_MARKER_B : WIRED_DOP_MARKER_A;
+        int32_t word = (int32_t)(marker << 24 | WIRED_DSD_IDLE << 16 | WIRED_DSD_IDLE << 8);
+        frames[2 * i] = word;
+        frames[2 * i + 1] = word;
+    }
+    if (phase) *phase = ph;
+}
+
+uint32_t wired_dop_phase_after(int32_t word) {
+    return ((uint32_t)word >> 24) == WIRED_DOP_MARKER_A ? 1u : 0u;
+}

@@ -76,7 +76,9 @@ CONFIG_LV_USE_CLIB_STRING=y
 CONFIG_LV_USE_CLIB_SPRINTF=y
 CONFIG_LV_DEF_REFR_PERIOD=33
 CONFIG_LV_FONT_MONTSERRAT_14=y
-CONFIG_LV_USE_TJPGD=y
+# Album art has its own TJpgDec with descaling (components/app/third_party/tjpgd). LVGL's
+# copy lacks the descaling, and nothing else in the UI decodes JPEG.
+CONFIG_LV_USE_TJPGD=n
 CONFIG_LV_USE_LOG=y
 CONFIG_LV_LOG_LEVEL_WARN=y
 CONFIG_LV_USE_ASSERT_NULL=y

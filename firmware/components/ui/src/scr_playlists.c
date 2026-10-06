@@ -407,6 +407,10 @@ static void pl_close(ui_screen_t *s) {
 
 // Queue entries for the playlist: all of it, or the PLAYER_QUEUE_MAX entries around
 // center (*first_out = the playlist index of items[0]).
+// Every entry is queued by its path. Looking each one up in the index would read the
+// card through the block cache entry by entry, seconds for a 5 000-entry playlist; the
+// player reads the tags of a path entry when it opens the file, and the quick menu of
+// Now Playing finds the library track of the playing one when it is asked.
 static queue_item_t *pl_items(pl_st_t *st, uint32_t center, uint32_t *n_out, uint32_t *first_out) {
     *n_out = 0;
     uint32_t n = st->n < PLAYER_QUEUE_MAX ? st->n : PLAYER_QUEUE_MAX;
@@ -414,15 +418,13 @@ static queue_item_t *pl_items(pl_st_t *st, uint32_t center, uint32_t *n_out, uin
     *first_out = first;
     queue_item_t *items = core_calloc(n ? n : 1, sizeof(queue_item_t));
     if (!items) return NULL;
-    library_t *lib = ui_library();
     for (uint32_t i = 0; i < n; i++) {
         const playlist_entry_t *e = playlist_get(st->pl, first + i);
+        items[i].track_id = LIB_ID_NONE;
         if (!e) continue;
         core_strlcpy(items[i].path, e->path, sizeof items[i].path);
         items[i].start_ms = e->start_ms;
         items[i].end_ms = e->end_ms;
-        // CUE virtual tracks and files outside the index play by path.
-        items[i].track_id = (lib && e->start_ms == 0 && e->end_ms == 0) ? library_find_path(lib, e->path) : LIB_ID_NONE;
     }
     *n_out = n;
     return items;

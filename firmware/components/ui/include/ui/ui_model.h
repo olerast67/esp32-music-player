@@ -48,8 +48,12 @@ typedef struct ui_model {
     char *(*read_text_file)(const char *path, size_t max_len);
     // List AutoEQ presets on the card (<state_dir>/eq/*.txt). Names without extension.
     uint32_t (*eq_presets)(char (*names)[DSP_PRESET_NAME_MAX], uint32_t max);
-    // Load cover art of the current track, scaled to size x size RGB565 (little-endian).
-    // Returns true when out holds an image. May be slow: the UI calls it from its task.
+    // Cover art of a track, scaled to side x side RGB565 (little-endian). Never blocks:
+    // returns true and fills out only when the image for exactly (path, offset, size, side)
+    // is already decoded. Otherwise it returns false and queues a background decode (only
+    // the newest request is kept); when that finishes the platform posts EV_COVER_READY
+    // (text = file name of the track, a = 1 decoded, 0 no usable image) and the UI calls
+    // load_cover again. The UI shows its placeholder meanwhile.
     bool (*load_cover)(const char *path, uint64_t offset, uint32_t size, uint16_t *out_rgb565, uint16_t side);
     const char *music_root;                    // "/sdcard"
     const char *state_dir;                     // "/sdcard/.player"
