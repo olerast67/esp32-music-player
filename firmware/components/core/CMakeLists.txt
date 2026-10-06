@@ -6,4 +6,7 @@ if(ESP_PLATFORM)
                            INCLUDE_DIRS include
                            PRIV_INCLUDE_DIRS src third_party)
     target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wno-unused-parameter -Wno-missing-field-initializers)
+    # Vendored decoders expect two's-complement wrap on corrupt input (see host/CMakeLists.txt).
+    set_source_files_properties(src/decoders/dec_flac.c src/decoders/dec_mp3.c src/decoders/dec_vorbis.c
+                                PROPERTIES COMPILE_OPTIONS -fwrapv)
 endif()

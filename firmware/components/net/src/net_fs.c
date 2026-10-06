@@ -228,6 +228,9 @@ int net_fs_rmdir(const char *path) {
 }
 
 int net_fs_rename(const char *from, const char *to) {
+    // POSIX rename() silently replaces an existing file; FAT refuses. Refuse everywhere.
+    bool to_is_dir = false;
+    if (net_fs_stat(to, &to_is_dir, NULL) == CORE_OK) return NET_EEXIST;
     if (rename(from, to) == 0) return CORE_OK;
     return net_errno_to_err(errno);
 }

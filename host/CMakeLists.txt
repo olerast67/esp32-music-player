@@ -46,6 +46,10 @@ if(NOT WIN32)
 endif()
 core_module(core_dsp dsp core_base)
 core_module(core_decoders decoders core_base)
+# Vendored decoders (dr_flac, minimp3, stb_vorbis) rely on two's-complement wrap on corrupt
+# input; -fwrapv makes that defined so the sanitizer fuzz run tests our code, not theirs.
+set_source_files_properties(${CORE_DIR}/src/decoders/dec_flac.c ${CORE_DIR}/src/decoders/dec_mp3.c
+                            ${CORE_DIR}/src/decoders/dec_vorbis.c PROPERTIES COMPILE_OPTIONS -fwrapv)
 core_module(core_library library core_decoders core_base)
 core_module(core_settings settings core_dsp core_base)
 core_module(core_player player core_library core_decoders core_dsp core_settings core_base)

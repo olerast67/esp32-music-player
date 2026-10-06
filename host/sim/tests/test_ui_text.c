@@ -24,9 +24,11 @@ static void conversions(const char *fmt, char *out, size_t n) {
     for (const char *p = fmt; *p && o + 2 < n; p++) {
         if (*p != '%') continue;
         p++;
+        if (*p == '\0') break;  // trailing '%'
         if (*p == '%') continue;
         while (*p && strchr("0123456789.-+ l", *p)) p++;
-        if (*p) out[o++] = *p;
+        if (*p == '\0') break;
+        out[o++] = *p;
     }
     out[o] = '\0';
 }
