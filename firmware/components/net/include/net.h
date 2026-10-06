@@ -33,8 +33,17 @@ typedef struct {
 // or STA with settings->wifi_ssid), mDNS and the HTTP server. Non-blocking;
 // state changes are posted as EV_WIFI_STATE.
 int net_start(const net_config_t *cfg);
-void net_stop(void);
+// Stop Wi-Fi mode and wait for the teardown (driver, netifs, HTTP server, mDNS). Running
+// transfers (upload, download, OTA) are aborted. CORE_OK when everything is down (or was
+// not running), CORE_EAGAIN when the teardown is still running: it continues in the
+// background (called from the HTTP server task, or it took longer than 20 s), and the caller
+// must not bring up Bluetooth before a later call returns CORE_OK.
+int net_stop(void);
 void net_status(wifi_status_t *out);
+// Milliseconds since the last HTTP request ended, 0 while one is running, UINT32_MAX when
+// there was none since Wi-Fi mode started (or it is off). The app counts web use as activity
+// for the auto power-off.
+uint32_t net_idle_ms(void);
 
 // The app forwards core events here (any task, cheap): EV_SCAN_PROGRESS / EV_SCAN_DONE
 // feed "library.scanning" and "library.files_seen" of GET /api/status. Other events

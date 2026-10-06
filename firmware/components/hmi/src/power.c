@@ -117,7 +117,8 @@ static bool expander_buttons_released(const board_config_t *b, uint16_t levels) 
 // The wake input must be idle before sleeping, or the chip wakes at once: a GPIO wake button
 // must be released; with the expander INT as wake source every button on the expander must
 // be released (a release is a change and would assert INT), then a last read clears INT.
-static void wait_wake_idle(const board_config_t *b, int wake, bool expander_int) {
+// Returns false when the line did not go idle in time.
+static bool wait_wake_idle(const board_config_t *b, int wake, bool expander_int) {
     int64_t deadline = esp_timer_get_time() + WAKE_RELEASE_TIMEOUT_US;
     int64_t idle_since = -1;
     while (esp_timer_get_time() < deadline) {
@@ -133,11 +134,11 @@ static void wait_wake_idle(const board_config_t *b, int wake, bool expander_int)
         } else if (idle_since < 0) {
             idle_since = now;
         } else if (now - idle_since >= WAKE_RELEASE_STABLE_MS * 1000) {
-            return;
+            return true;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    ESP_LOGW(TAG, "wake input GPIO%d did not go idle: the player may wake up at once", wake);
+    return false;
 }
 
 void power_off(const board_config_t *board) {
@@ -162,7 +163,17 @@ void power_off(const board_config_t *board) {
             .intr_type = GPIO_INTR_DISABLE,
         };
         gpio_config(&io);
-        wait_wake_idle(board, wake, expander_int);
+        if (!wait_wake_idle(board, wake, expander_int)) {
+            if (gpio_get_level((gpio_num_t)wake) == 0) {
+                // A line that stays low (key held for seconds, INT not connected or shorted)
+                // would wake the chip at once, again and again, and drain the battery.
+                ESP_LOGE(TAG, "wake line GPIO%d stays low: sleeping without a key wake (reset starts the player)",
+                         wake);
+                wake_ok = false;
+            } else {
+                ESP_LOGW(TAG, "wake input GPIO%d did not settle: the player may wake up at once", wake);
+            }
+        }
     }
 
     // Light sleep left a timer wakeup armed (esp_pm enables it with 0 us): clear all sources.
@@ -170,6 +181,7 @@ void power_off(const board_config_t *board) {
     if (wake_ok) {
         if (hmi_gpio_has_pulls(wake)) {
             // RTC pull-up keeps an active-low button (to GND) idle high during deep sleep.
+            // GPIO34..39 (Lite: expander INT on GPIO39) have none: the board's resistor does it.
             rtc_gpio_pullup_en((gpio_num_t)wake);
             rtc_gpio_pulldown_dis((gpio_num_t)wake);
         }

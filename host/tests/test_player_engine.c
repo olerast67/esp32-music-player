@@ -708,6 +708,308 @@ TEST(dsp_eq_flags) {
     mem_sink_free(&m);
 }
 
+// Counts samples with bits set below the given resolution (bits = 16: any of the low 16).
+static uint64_t below_bits(const int32_t *pcm, uint64_t samples, unsigned bits) {
+    const uint32_t mask = (uint32_t)((1ull << (32 - bits)) - 1);
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < samples; i++) n += ((uint32_t)pcm[i] & mask) != 0;
+    return n;
+}
+
+TEST(dither_resolution_follows_sink) {
+    // 1. Bluetooth-like sink that dithers itself: the DSP delivers Q31 without its own dither.
+    // 2. The same sink without SINK_CAP_DITHERS: the DSP reduces to the negotiated 16 bits.
+    for (int k = 0; k < 2; k++) {
+        mem_sink_t m;
+        mem_sink_init(&m, "bluetooth", k == 0 ? SINK_CAP_DITHERS : 0);
+        m.fixed_rate = 44100;
+        m.fixed_bits = 16;
+        player_t *p = new_player(&m, -6.0f);
+        play_one(p, data_path("wav_s16_44k.wav"));
+        run_n(p, 4);
+        player_status_t st = status_of(p);
+        CHECK(st.dsp_flags & DSP_FLAG_SW_VOLUME);
+        CHECK(!st.bitperfect);
+        if (k == 0) {
+            CHECK(!(st.dsp_flags & DSP_FLAG_DITHER));
+            CHECK(below_bits(m.pcm, m.frames * 2, 16) > m.frames);  // finer than 16 bits
+        } else {
+            CHECK(st.dsp_flags & DSP_FLAG_DITHER);
+            CHECK_EQ_INT(below_bits(m.pcm, m.frames * 2, 16), 0);
+        }
+        free_player(p);
+        mem_sink_free(&m);
+    }
+    // 3. Bit-perfect (32-bit slot) sink, 16-bit source at -30 dB: dithered to 24 bits, not to 16.
+    mem_sink_t m;
+    mem_sink_init(&m, "wired", PCM_CAPS);
+    player_t *p = new_player(&m, -30.0f);
+    play_one(p, data_path("wav_s16_44k.wav"));
+    run_n(p, 4);
+    player_status_t st = status_of(p);
+    CHECK_EQ_INT(st.out_fmt.bits, 16);  // negotiated as the source
+    CHECK(st.dsp_flags & DSP_FLAG_DITHER);
+    CHECK_EQ_INT(below_bits(m.pcm, m.frames * 2, 24), 0);
+    CHECK(below_bits(m.pcm, m.frames * 2, 16) > m.frames);
+    free_player(p);
+    mem_sink_free(&m);
+    // 4. A sink without SINK_CAP_BITPERFECT is never reported bit-perfect, even with a
+    //    matching format, the DSP bypassed and full volume.
+    for (int k = 0; k < 2; k++) {
+        mem_sink_init(&m, "bluetooth", k == 0 ? 0 : SINK_CAP_DITHERS);
+        m.fixed_rate = 44100;
+        m.fixed_bits = 16;
+        p = new_player(&m, 0.0f);
+        play_one(p, data_path("wav_s16_44k.wav"));
+        run_n(p, 2);
+        st = status_of(p);
+        CHECK_EQ_INT(st.dsp_flags, 0);
+        CHECK(!st.bitperfect);
+        free_player(p);
+        mem_sink_free(&m);
+    }
+}
+
+TEST(volume_to_unity_keeps_every_frame) {
+    // Software volume -1 dB -> 0 dB mid-track: the DSP ramps to unity and goes to bypass.
+    // The 1 ms it delayed while active is played out, so the output is the whole file after
+    // the initial delay, and bit-exact from the switch on.
+    uint64_t nref = 0;
+    int32_t *ref = decode_all(data_path("wav_s16_44k.wav"), &nref, NULL);
+    const uint64_t D = 43;  // limiter lookahead at 44.1 kHz (44 frames) minus one
+    mem_sink_t m;
+    mem_sink_init(&m, "pcm5102a", PCM_CAPS);
+    player_t *p = new_player(&m, -1.0f);
+    play_one(p, data_path("wav_s16_44k.wav"));
+    run_n(p, 5);
+    CHECK(!status_of(p).bitperfect);
+    player_cmd_set_volume_db(p, 0.0f);
+    run_n(p, 3);
+    CHECK(status_of(p).bitperfect);
+    run_to_stop(p, 10000);
+    CHECK_EQ_INT(m.frames, nref + D);
+    uint64_t bad = 0, inexact = 0;
+    for (uint64_t i = 0; ref && i < nref && D + i < m.frames; i++) {
+        for (unsigned c = 0; c < 2; c++) {
+            const double v = m.pcm[(D + i) * 2 + c], r = ref[i * 2 + c];
+            if (i >= 8 * 1024) {
+                inexact += v != r;
+            } else {
+                const double g = pow(10, -1.0 / 20);
+                bad += v < CORE_MIN(g * r, r) - 70000 || v > CORE_MAX(g * r, r) + 70000;  // 16-bit dither
+            }
+        }
+    }
+    CHECK_EQ_INT(bad, 0);
+    CHECK_EQ_INT(inexact, 0);
+    free(ref);
+    free_player(p);
+    mem_sink_free(&m);
+}
+
+static void put_le(uint8_t *p, uint64_t v, int n) {
+    for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+// Stereo DSD64 DSF with `frames` DoP frames (16 DSD bits per channel each).
+static bool write_dsf(const char *path, uint32_t frames) {
+    const uint32_t block = 4096, ch = 2;
+    const uint32_t groups = (frames * 2u + block - 1) / block;
+    const uint64_t data = (uint64_t)groups * block * ch;
+    uint8_t h[92];
+    memset(h, 0, sizeof h);
+    memcpy(h, "DSD ", 4);
+    put_le(h + 4, 28, 8);
+    put_le(h + 12, sizeof h + data, 8);
+    memcpy(h + 28, "fmt ", 4);
+    put_le(h + 32, 52, 8);
+    put_le(h + 40, 1, 4);        // format version
+    put_le(h + 48, 2, 4);        // channel type: stereo
+    put_le(h + 52, ch, 4);
+    put_le(h + 56, 2822400, 4);  // DSD64
+    put_le(h + 60, 1, 4);        // 1 bit per sample, LSB first
+    put_le(h + 64, (uint64_t)frames * 16, 8);
+    put_le(h + 72, block, 4);
+    memcpy(h + 80, "data", 4);
+    put_le(h + 84, 12 + data, 8);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    fwrite(h, 1, sizeof h, f);
+    for (uint64_t i = 0; i < data; i++) fputc(0x69, f);  // DSD idle pattern
+    return fclose(f) == 0;
+}
+
+TEST(dop_markers_alternate_across_entries) {
+    // Two DSF files with an odd number of DoP frames each: every file starts with 0x05, so
+    // without a phase fix the join would repeat a marker.
+    mkdir_(TMP);
+    CHECK(write_dsf(TMP "/odd_a.dsf", 4097));
+    CHECK(write_dsf(TMP "/odd_b.dsf", 4097));
+    mem_sink_t m;
+    mem_sink_init(&m, "dac", PCM_CAPS | SINK_CAP_DOP);
+    m.accept_dop = true;
+    player_t *p = new_player(&m, 0.0f);
+    const char *files[] = {TMP "/odd_a.dsf", TMP "/odd_b.dsf", TMP "/odd_a.dsf"};
+    play_paths(p, files, 3, 0);
+    run_to_stop(p, 10000);
+    CHECK_EQ_INT(m.frames, 3 * 4097);
+    CHECK_EQ_INT(m.opens, 1);
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < m.frames; i++) {
+        for (unsigned c = 0; c < 2; c++) {
+            uint8_t mk = (uint8_t)((uint32_t)m.pcm[i * 2 + c] >> 24);
+            uint8_t prev = i ? (uint8_t)((uint32_t)m.pcm[(i - 1) * 2 + c] >> 24) : 0;
+            bad += (mk != 0x05 && mk != 0xFA) || mk == prev;
+        }
+    }
+    CHECK_EQ_INT(bad, 0);
+    free_player(p);
+    mem_sink_free(&m);
+}
+
+TEST(end_of_queue_drain_and_new_commands) {
+    core_set_clock(fake_clock);
+    g_now = 5000;
+    // The sink reports queued audio, so the end of the queue waits for it to play out.
+    mem_sink_t m, b;
+    mem_sink_init(&m, "wired", PCM_CAPS);
+    m.level = 3000;
+    player_t *p = new_player(&m, 0.0f);
+    play_one(p, data_path("wav_s16_44k.wav"));
+    for (int i = 0; i < 100 && p->drain == DRAIN_NONE; i++) player_run_once(p);
+    CHECK(p->drain == DRAIN_STOP);
+    CHECK(status_of(p).state == PLAYER_PLAYING);
+    // 1. A new album in that window plays; the old stop does not end it.
+    uint64_t before = m.frames;
+    const char *two[] = {data_path("wav_s16_22k_mono.wav"), data_path("wav_s16_44k.wav")};
+    play_paths(p, two, 2, 0);
+    for (int i = 0; i < 400 && status_of(p).state == PLAYER_PLAYING; i++) {
+        g_now += 200;
+        player_run_once(p);
+    }
+    CHECK_EQ_INT(m.frames - before, 11025 + 44100);
+    CHECK(status_of(p).state == PLAYER_STOPPED);
+    // 2. The output changes while the tail plays out: the stop completes, nothing replays.
+    play_one(p, data_path("wav_s16_44k.wav"));
+    for (int i = 0; i < 100 && p->drain == DRAIN_NONE; i++) player_run_once(p);
+    CHECK(p->drain == DRAIN_STOP);
+    mem_sink_init(&b, "bluetooth", PCM_CAPS);
+    player_cmd_set_sink(p, &b.sink);
+    run_n(p, 20);
+    CHECK(status_of(p).state == PLAYER_STOPPED);
+    CHECK_EQ_INT(b.frames, 0);
+    free_player(p);
+    mem_sink_free(&m);
+    mem_sink_free(&b);
+    core_set_clock(NULL);
+}
+
+TEST(jump_drops_stale_prefetch) {
+    mkdir_(TMP);
+    double f = 440.0;
+    CHECK(wavgen_write(TMP "/j.wav", 8000, 1, 16, 40000, sine16, &f, NULL));  // 5 s
+    mem_sink_t m;
+    mem_sink_init(&m, "mem", PCM_CAPS);
+    m.discard = true;
+    player_t *p = new_player(&m, 0.0f);
+    const char *files[] = {TMP "/j.wav", TMP "/j.wav", TMP "/j.wav", TMP "/j.wav"};
+    play_paths(p, files, 4, 0);
+    for (int i = 0; i < 100 && !p->next.open; i++) player_run_once(p);
+    CHECK(p->next.open && p->next.qpos == 1);  // prefetched in the last 2 s of entry 0
+    player_cmd_queue_jump(p, 2);
+    player_run_once(p);
+    CHECK_EQ_INT(status_of(p).queue_index, 2);
+    CHECK(!p->next.open || p->next.qpos != 1);
+    // Entry 2 gets its own prefetch of entry 3 (gapless kept).
+    bool prefetched = false;
+    for (int i = 0; i < 100 && status_of(p).queue_index == 2; i++) {
+        player_run_once(p);
+        if (p->next.open && p->next.qpos == 3) prefetched = true;
+    }
+    CHECK(prefetched);
+    free_player(p);
+    mem_sink_free(&m);
+}
+
+TEST(pause_without_output_stays_paused) {
+    mem_sink_t a, b;
+    mem_sink_init(&a, "wired", PCM_CAPS);
+    mem_sink_init(&b, "wired", PCM_CAPS);
+    player_t *p = new_player(&a, 0.0f);
+    play_one(p, data_path("wav_s16_44k.wav"));
+    run_n(p, 2);
+    // Mode switch: no output, playback waits for the next one.
+    player_cmd_set_sink(p, NULL);
+    run_n(p, 2);
+    CHECK(status_of(p).state == PLAYER_PAUSED);
+    CHECK(p->resume_on_sink);
+    // An explicit pause in that window cancels the automatic resume.
+    player_cmd_pause(p);
+    player_cmd_set_sink(p, &b.sink);
+    run_n(p, 2);
+    CHECK(status_of(p).state == PLAYER_PAUSED);
+    CHECK_EQ_INT(b.frames, 0);
+    // Toggle without output: armed, disarmed, armed again; the next output then plays.
+    player_cmd_set_sink(p, NULL);
+    player_cmd_toggle_pause(p);
+    run_n(p, 1);
+    CHECK(p->resume_on_sink);
+    player_cmd_toggle_pause(p);
+    run_n(p, 1);
+    CHECK(!p->resume_on_sink);
+    player_cmd_toggle_pause(p);
+    player_cmd_set_sink(p, &a.sink);
+    run_n(p, 2);
+    CHECK(status_of(p).state == PLAYER_PLAYING);
+    free_player(p);
+    mem_sink_free(&a);
+    mem_sink_free(&b);
+}
+
+TEST(commands_follow_audible_entry) {
+    // 2000 frames sit in the sink buffer: after the gapless switch A stays audible (and on
+    // the screen) for a moment while B is already decoding.
+    for (int k = 0; k < 3; k++) {
+        mem_sink_t m;
+        mem_sink_init(&m, "bt", PCM_CAPS);
+        m.level = 2000;
+        player_t *p = new_player(&m, 0.0f);
+        const char *files[] = {data_path("gap_a.flac"), data_path("gap_b.flac"), data_path("wav_s16_44k.wav")};
+        play_paths(p, files, 3, 0);
+        for (int i = 0; i < 100 && !p->sw_pending; i++) player_run_once(p);
+        CHECK(p->sw_pending);
+        player_status_t st0 = status_of(p);
+        CHECK_STR(st0.title, "gap_a");
+        const uint32_t shown = st0.position_ms;
+        if (k == 0) {
+            // NEXT while A is shown: B (not the entry after it).
+            player_cmd_next(p);
+            player_run_once(p);
+            player_status_t st = status_of(p);
+            CHECK_EQ_INT(st.queue_index, 1);
+            CHECK_STR(st.title, "gap_b");
+            CHECK(st.position_ms < 50);
+        } else if (k == 1) {
+            // A relative seek back counts from A's position and lands in A.
+            player_cmd_seek_relative_ms(p, -200);
+            player_run_once(p);
+            player_status_t st = status_of(p);
+            CHECK_EQ_INT(st.queue_index, 0);
+            CHECK_STR(st.title, "gap_a");
+            CHECK_NEAR(st.position_ms, shown - 200.0, 40);
+        } else {
+            // A relative seek past A's end continues into B.
+            player_cmd_seek_relative_ms(p, 200);
+            player_run_once(p);
+            player_status_t st = status_of(p);
+            CHECK_EQ_INT(st.queue_index, 1);
+            CHECK_NEAR(st.position_ms, shown + 200.0 - 507.0, 40);
+        }
+        free_player(p);
+        mem_sink_free(&m);
+    }
+}
+
 TEST(sleep_timer_fade_and_pause) {
     core_set_clock(fake_clock);
     g_now = 1000;
@@ -1024,7 +1326,11 @@ TEST_MAIN(core_events_set_sink(ev_sink, NULL);
           RUN(passthrough_vectors) RUN(gapless_flac_pair) RUN(gapless_mp3_pair_length) RUN(cue_split)
               RUN(resample_to_bluetooth_rate) RUN(mono_upmix) RUN(dop_negotiated_and_refused) RUN(seek_accuracy)
                   RUN(pause_resume_partial_writes) RUN(sink_change_keeps_position) RUN(volume_limit_and_paths)
-                      RUN(dsp_eq_flags) RUN(sleep_timer_fade_and_pause) RUN(error_skipping)
+                      RUN(dsp_eq_flags) RUN(dither_resolution_follows_sink) RUN(volume_to_unity_keeps_every_frame)
+                          RUN(dop_markers_alternate_across_entries) RUN(end_of_queue_drain_and_new_commands)
+                              RUN(jump_drops_stale_prefetch) RUN(pause_without_output_stays_paused)
+                                  RUN(commands_follow_audible_entry) RUN(sleep_timer_fade_and_pause)
+                          RUN(error_skipping)
                           RUN(metadata_and_title_fallback) RUN(format_change_reopens_after_drain)
                               RUN(status_follows_audible_track) RUN(underrun_counter) RUN(prefetch_timing)
                                   RUN(resampled_gapless_keeps_output) RUN(replaygain_album_context))

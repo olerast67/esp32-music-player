@@ -44,6 +44,16 @@ extern "C" {
 #define UI_PROGRESS_PERIOD_MS 250u  // 4 Hz status and progress refresh
 #define UI_FAST_STEPS 4             // |steps| at or above this show the letter overlay on sorted lists
 
+// Screen stack. Ordinary screens stop UI_STACK_RESERVE entries short of the end, so a
+// system screen (no card, low battery) and its dialogs can always be shown.
+#define UI_STACK_MAX 20
+#define UI_STACK_RESERVE 4
+
+// Wheel steps for value editors. UI_IN_ROTATE carries steps accelerated for lists (up to
+// 64 per event); a volume or a gain must not jump by tens of dB on a quick flick, so an
+// editor takes at most max steps per event (one event is one or a few detents).
+static inline int32_t ui_value_steps(int32_t steps, int32_t max) { return CORE_CLAMP(steps, -max, max); }
+
 // ---------------------------------------------------------------------------
 // Text helpers (ui_text.c)
 // ---------------------------------------------------------------------------
@@ -113,6 +123,7 @@ struct ui_screen {
 };
 
 bool ui_push(const ui_screen_ops_t *ops, const void *arg);  // false when the stack is full
+void ui_each(void (*fn)(ui_screen_t *s, void *user), void *user);  // every screen, built or not
 void ui_pop(void);
 void ui_pop_to_home(void);
 void ui_pop_all_of(const ui_screen_ops_t *ops);    // remove every instance (e.g. a system screen)
@@ -139,12 +150,21 @@ bool ui_hold_active(void);
 const battery_status_t *ui_battery(void);          // cached, refreshed every few seconds and on EV_BATTERY
 bool ui_scanning(void);                            // library scan in progress (EV_SCAN_PROGRESS seen)
 void ui_scan_progress(uint32_t *seen, uint32_t *total);
+// Library generation: grows on EV_SCAN_DONE and EV_STORAGE. Library ids are valid for one
+// snapshot only (core/library.h), so anything that keeps ids compares generations.
+uint32_t ui_library_gen(void);
 void ui_toast(const char *text);
 void ui_toastf(const char *fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 1, 2)))
 #endif
     ;
+// Queue windows. The player keeps at most PLAYER_QUEUE_MAX entries: a longer list is
+// queued as a window of max entries around the chosen one. Returns the first index.
+uint32_t ui_window_start(uint32_t total, uint32_t center, uint32_t max);
+// Random sample for "shuffle all" on a list longer than the queue: moves want distinct
+// entries picked uniformly from the whole array to its front (partial Fisher-Yates).
+void ui_sample_ids(lib_id_t *ids, uint32_t total, uint32_t want, uint32_t seed);
 // Common playback actions that also open Now Playing.
 void ui_play_ids(const lib_id_t *ids, uint32_t n, uint32_t start, bool shuffle);
 void ui_play_items(const queue_item_t *items, uint32_t n, uint32_t start, bool shuffle);
@@ -261,6 +281,8 @@ void overlay_letter(uint32_t letter);
 void overlay_letter_hide(void);
 void overlay_hide_all(void);
 bool overlay_letter_visible(void);
+bool overlay_hold_visible(void);
+const char *overlay_toast_text(void);  // text of the toast on screen, NULL when none (tests)
 
 // ---------------------------------------------------------------------------
 // Modal widgets (w_sheet.c, w_dialog.c, w_editor.c)
@@ -345,6 +367,7 @@ typedef struct {
     const ui_menu_item_t *items;
     uint8_t count;
     bool icons;
+    bool live;  // values change on their own (uptime, scan progress): refreshed every second
 } ui_menu_page_t;
 
 extern const ui_screen_ops_t scr_menu_ops;  // arg: const ui_menu_page_t *
@@ -375,6 +398,10 @@ extern const ui_screen_ops_t scr_library_ops;
 void ui_open_library(lib_view_t view, lib_id_t parent, const char *title, lib_id_t select_id);
 // Queue helpers for library ids (track_id entries, the player resolves paths).
 void ui_enqueue_ids(const lib_id_t *ids, uint32_t n, bool play_next);
+// After a scan or a card change: re-find the parents of the library screens in the stack
+// (ids change between snapshots), drop the ones whose parent is gone and let the others
+// re-read their counts. Called by ui_on_event before the event reaches the screens.
+void ui_library_revalidate(void);
 // Context actions for a set of tracks ("Play", "Play next", "Add to queue", ...).
 void ui_track_actions_sheet(const char *title, lib_view_t view, lib_id_t parent, lib_id_t single_track,
                             lib_id_t artist_id, const char *artist_name, lib_id_t album_id);

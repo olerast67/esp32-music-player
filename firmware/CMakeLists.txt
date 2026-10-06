@@ -8,8 +8,11 @@
 # another board. Pass -DPLAYER_VERSION=1.2.3 for releases (semver, may carry "-rc.1" or build
 # metadata: "0.2.0-dev+abc1234" becomes "0.2.0-dev+abc1234.lite"). The board comes from
 # -DPLAYER_BOARD=lite|pro, else from the sdkconfig.defaults.<board> file in SDKCONFIG_DEFAULTS,
-# else from an existing sdkconfig, else "lite" (the Kconfig default). The firmware checks at
-# boot that the tag matches the board it was compiled for.
+# else from an existing sdkconfig, else "lite" (the Kconfig default). An existing sdkconfig
+# wins over SDKCONFIG_DEFAULTS, so a build directory configured for the other board would
+# carry the wrong tag: after project() the tag is compared with the effective Kconfig board
+# and the configuration stops on a mismatch. The firmware also checks at boot that the tag
+# matches the board it was compiled for, and rolls such an update back.
 cmake_minimum_required(VERSION 3.22)
 
 set(PLAYER_VERSION "0.1.0" CACHE STRING "Firmware version without the board tag (semver)")
@@ -59,3 +62,18 @@ message(STATUS "esp32-music-player ${PROJECT_VER}")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(esp32_music_player)
+
+# project() has read the effective sdkconfig (CONFIG_* variables are set here).
+if(CONFIG_PLAYER_BOARD_PRO)
+    set(_config_board "pro")
+elseif(CONFIG_PLAYER_BOARD_LITE)
+    set(_config_board "lite")
+else()
+    set(_config_board "")
+endif()
+if(NOT _config_board STREQUAL PLAYER_BOARD)
+    message(FATAL_ERROR
+        "The version tag says '+${PLAYER_BOARD}' but the sdkconfig (${SDKCONFIG}) is configured for "
+        "board '${_config_board}'. An existing sdkconfig wins over SDKCONFIG_DEFAULTS: use a separate "
+        "build directory per board, delete that sdkconfig, or pass -DPLAYER_BOARD=${_config_board}.")
+endif()

@@ -32,6 +32,18 @@ menu "Music player"
         default 1024
         range 128 3072
 
+    config PLAYER_WIRED_FIFO_MS
+        int "Wired output: PCM buffer in PSRAM ahead of the I2S DMA (ms)"
+        default 200
+        range 40 500
+        help
+            Audio queued between the player and the I2S DMA (which holds only ~43 ms at
+            44.1 kHz), at the current sample rate. It covers file opens, tag and CUE reads and
+            scrobble writes at track boundaries, which run in the audio task. Allocated once
+            for the board's highest rate (32-bit stereo, 8 bytes per frame: 200 ms at 192 kHz
+            = 300 KiB). Software volume changes on DACs without hardware volume (PCM5102A)
+            are heard this much later; pause, seek and hardware volume act at once.
+
     config PLAYER_SD_DMA_CHUNK_KB
         int "SD card DMA bounce buffer in internal RAM (KiB)"
         default 16

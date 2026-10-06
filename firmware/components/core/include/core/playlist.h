@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // M3U/M3U8 playlists (read: relative/absolute paths, CP1251 or UTF-8 with or
 // without BOM, #EXTINF ignored except title; write: UTF-8 .m3u8 with relative
-// paths) and CUE sheets (FILE/TRACK/INDEX 01, TITLE, PERFORMER, REM GAIN).
+// paths, CUE ranges in "#EXT-EMP-RANGE:start,end" lines that are read back) and CUE
+// sheets (FILE/TRACK/INDEX 01, TITLE, PERFORMER, REM GAIN). A playlist whose save was
+// interrupted is read from (and on the next save restored from) "<path>.tmp".
 #pragma once
 
 #include "core/base.h"

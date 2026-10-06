@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Release on a version tag: git tag v0.1.0 && git push origin v0.1.0
-# Builds both boards (firmware.yml), attaches merged images, app images for OTA and card
-# updates, ELF files, web flasher manifests, a web flasher bundle and SHA256SUMS to a
-# GitHub release, then deploys the web flasher to GitHub Pages when PAGES_ENABLED is set
-# (see pages.yml).
+# Builds both boards (firmware.yml builds with -DPLAYER_VERSION=<tag without "v">, so the
+# images report 0.1.0+lite and 0.1.0+pro), attaches merged images, app images for OTA and
+# card updates, ELF files, web flasher manifests, a web flasher bundle, the third-party
+# license file and SHA256SUMS to a GitHub release, then deploys the web flasher to GitHub
+# Pages when PAGES_ENABLED is set (see pages.yml for the one-time settings).
 name: Release
 
 on:
@@ -76,6 +77,7 @@ jobs:
           | `esp32-music-player-{version}-<board>-app.bin` | app only: OTA upload in the web interface, or `/update/firmware.bin` on the card |
           | `esp32-music-player-{version}-web-flasher.zip` | the browser flasher with these images; unpack, run `python -m http.server 8000`, open `http://localhost:8000` |
           | `esp32-music-player-{version}-<board>.elf` | debug symbols for crash dumps |
+          | `esp32-music-player-{version}-licenses.txt` | copyright notices and license texts of everything in the firmware |
           | `SHA256SUMS.txt` | checksums |
 
           From the browser (desktop Chrome or Edge): https://{owner}.github.io/{name}/ when GitHub Pages is enabled, or the web flasher zip above.
@@ -104,6 +106,7 @@ jobs:
             dist/*.elf
             dist/manifest-*.json
             dist/*.zip
+            dist/*-licenses.txt
             dist/SHA256SUMS.txt
 
   pages:

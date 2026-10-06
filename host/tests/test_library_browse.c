@@ -297,6 +297,7 @@ TEST(m3u8_save) {
               "../music/Artist/01 a.mp3\n"
               "local.flac\n"
               "#EXTINF:185,Война\n"
+              "#EXT-EMP-RANGE:60000,245000\n"
               "../music/Кино/cue.flac\n");
     // Round trip.
     playlist_t *q = playlist_load_m3u(ROOT "/pl/out.m3u8");
@@ -307,6 +308,13 @@ TEST(m3u8_save) {
     }
     CHECK_STR(playlist_get(q, 0)->title, "Title A");
     CHECK_STR(playlist_get(q, 0)->artist, "Artist");
+    // The CUE track keeps its range (else it would play the whole image).
+    if (playlist_count(q) == 3) {
+        CHECK_EQ_INT(playlist_get(q, 2)->start_ms, 60000);
+        CHECK_EQ_INT(playlist_get(q, 2)->end_ms, 245000);
+        CHECK_EQ_INT(playlist_get(q, 1)->start_ms, 0);
+        CHECK_EQ_INT(playlist_get(q, 1)->end_ms, 0);
+    }
     // Overwrite an existing playlist atomically.
     CHECK_EQ_INT(playlist_save_m3u8(q, ROOT "/pl/out.m3u8"), CORE_OK);
     playlist_free(q);
@@ -317,6 +325,90 @@ TEST(m3u8_save) {
     CHECK_EQ_INT(playlist_count(NULL), 0);
     CHECK(playlist_get(NULL, 0) == NULL);
     CHECK_EQ_INT(playlist_save_m3u8(NULL, "x"), CORE_EINVAL);
+}
+
+TEST(m3u8_interrupted_save) {
+    // Power lost between "remove" and "rename": only favorites.m3u8.tmp is left. It is read,
+    // and the next save (the "add to favourites" path: load, append, save) keeps its entries.
+    playlist_t *p = playlist_new();
+    playlist_entry_t e;
+    memset(&e, 0, sizeof e);
+    for (int i = 0; i < 3; i++) {
+        snprintf(e.path, sizeof e.path, ROOT "/music/fav%d.mp3", i);
+        CHECK_EQ_INT(playlist_add(p, &e), CORE_OK);
+    }
+    CHECK_EQ_INT(playlist_save_m3u8(p, ROOT "/pl/favorites.m3u8"), CORE_OK);
+    playlist_free(p);
+    CHECK_EQ_INT(lfs_replace(ROOT "/pl/favorites.m3u8", ROOT "/pl/favorites.m3u8.tmp"), CORE_OK);
+    CHECK(!lfs_exists(ROOT "/pl/favorites.m3u8"));
+    p = playlist_load_m3u(ROOT "/pl/favorites.m3u8");
+    CHECK(p != NULL);
+    if (!p) return;
+    CHECK_EQ_INT(playlist_count(p), 3);
+    snprintf(e.path, sizeof e.path, ROOT "/music/fav3.mp3");
+    CHECK_EQ_INT(playlist_add(p, &e), CORE_OK);
+    CHECK_EQ_INT(playlist_save_m3u8(p, ROOT "/pl/favorites.m3u8"), CORE_OK);
+    playlist_free(p);
+    CHECK(!lfs_exists(ROOT "/pl/favorites.m3u8.tmp"));
+    p = playlist_load_m3u(ROOT "/pl/favorites.m3u8");
+    CHECK_EQ_INT(playlist_count(p), 4);
+    if (playlist_count(p) == 4) CHECK_STR(playlist_get(p, 0)->path, ROOT "/music/fav0.mp3");
+    playlist_free(p);
+    // Saving a new list over a playlist that exists only as .tmp: the .tmp is put in place
+    // first, then replaced as a whole (never truncated while it is the only copy).
+    CHECK_EQ_INT(lfs_replace(ROOT "/pl/favorites.m3u8", ROOT "/pl/favorites.m3u8.tmp"), CORE_OK);
+    p = playlist_new();
+    snprintf(e.path, sizeof e.path, ROOT "/music/only.mp3");
+    CHECK_EQ_INT(playlist_add(p, &e), CORE_OK);
+    CHECK_EQ_INT(playlist_save_m3u8(p, ROOT "/pl/favorites.m3u8"), CORE_OK);
+    playlist_free(p);
+    CHECK(!lfs_exists(ROOT "/pl/favorites.m3u8.tmp"));
+    p = playlist_load_m3u(ROOT "/pl/favorites.m3u8");
+    CHECK_EQ_INT(playlist_count(p), 1);
+    playlist_free(p);
+}
+
+TEST(m3u8_large_utf8) {
+    // A UTF-8 playlist without BOM over 64 KiB whose first 64 KiB end inside a Cyrillic
+    // character must not be taken for CP1251 (every path would turn into mojibake), as the
+    // player's own favourites once they grow past 64 KiB.
+    bool cut_any = false;
+    for (int shift = 0; shift < 4; shift++) {
+        FILE *f = fopen(ROOT "/pl/large.m3u8", "wb");
+        CHECK(f != NULL);
+        if (!f) return;
+        size_t n = 0;
+        n += (size_t)fprintf(f, "%.*s", shift, "xxx");
+        int count = 0;
+        char line[128];
+        bool cut = false;
+        while (n < 70000) {
+            int len = snprintf(line, sizeof line, "Музыка/Исполнитель %04d/Песня.mp3\n", count++);
+            // Byte 65535 (the last of the sample) is the lead byte of a 2-byte character?
+            if (n <= 65535 && n + (size_t)len > 65535) cut = ((uint8_t)line[65535 - n] & 0xE0) == 0xC0;
+            fputs(line, f);
+            n += (size_t)len;
+        }
+        fclose(f);
+        cut_any |= cut;
+        playlist_t *p = playlist_load_m3u(ROOT "/pl/large.m3u8");
+        CHECK(p != NULL);
+        if (!p) return;
+        CHECK_EQ_INT(playlist_count(p), (uint32_t)count);
+        int bad = 0;
+        for (uint32_t i = 0; i < playlist_count(p); i++) bad += strstr(playlist_get(p, i)->path, "Исполнитель") == NULL;
+        CHECK_EQ_INT(bad, 0);
+        playlist_free(p);
+    }
+    CHECK(cut_any);  // at least one layout really cuts a character at the end of the sample
+    // A CP1251 file stays CP1251.
+    FILE *f = fopen(ROOT "/pl/large1251.m3u", "wb");
+    for (int i = 0; i < 4000; i++) fprintf(f, "\xCC\xF3\xE7\xFB\xEA\xE0/%04d.mp3\n", i);  // "Музыка"
+    fclose(f);
+    playlist_t *p = playlist_load_m3u(ROOT "/pl/large1251.m3u");
+    CHECK_EQ_INT(playlist_count(p), 4000);
+    if (playlist_count(p) == 4000) CHECK(strstr(playlist_get(p, 3999)->path, "Музыка/3999.mp3") != NULL);
+    playlist_free(p);
 }
 
 // ----------------------------------------------------------------- CUE ----
@@ -407,5 +499,5 @@ static void run_all(void) {
 
 TEST(setup) { run_all(); }
 
-TEST_MAIN(RUN(setup) RUN(list_and_sort) RUN(m3u_read) RUN(m3u_device_paths) RUN(m3u8_save) RUN(cue_cp1251)
-              RUN(cue_files))
+TEST_MAIN(RUN(setup) RUN(list_and_sort) RUN(m3u_read) RUN(m3u_device_paths) RUN(m3u8_save)
+              RUN(m3u8_interrupted_save) RUN(m3u8_large_utf8) RUN(cue_cp1251) RUN(cue_files))

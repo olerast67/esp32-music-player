@@ -34,10 +34,18 @@ bool bt_sink_is_paused(void);
 // s16 stereo, silence when nothing is queued. Runs in the Bluedroid A2DP source task.
 int32_t bt_sink_data_cb(uint8_t *buf, int32_t len);
 void bt_sink_get_stats(bt_audio_stats_t *out);  // FIFO part of the statistics
+// The sink's own attenuation in the 16-bit conversion (0 dB while the headphones apply the
+// volume). Any task; takes effect with the next write.
+void bt_sink_set_gain_db(float db);
+// Drop what is queued at the next A2DP read (the audio was made for other headphones, at
+// another gain). Any task.
+void bt_sink_discard(void);
 
 // State machine side (bt.c), called by the sink from the audio task.
 void bt_core_sink_open(bool open);
 void bt_core_sink_paused(bool paused);
+// The player volume (dB): sent to headphones with absolute volume, else applied by the sink.
+void bt_core_volume(float db);
 // Codec line for describe(): "SBC-XQ 452 kbps", "SBC 328 kbps", "" when not connected.
 void bt_core_describe(char *out, size_t out_size);
 

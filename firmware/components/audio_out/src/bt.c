@@ -4,6 +4,16 @@
 // Bluedroid internal SBC encoder, SBC-XQ negotiation with per-device memory, AVRCP controller
 // (absolute volume) and target (buttons on the headphones).
 //
+// Volume: the player hands its volume to the sink (bt_core_volume). With AVRCP absolute
+// volume it goes to the headphones as SetAbsoluteVolume and the sink plays at 0 dB; their
+// own volume changes come back as BT_REMOTE_VOLUME_ABS and become the player volume, so the
+// two never attenuate on top of each other. Without absolute volume (or until the
+// headphones acknowledged it) the sink attenuates in its 16-bit conversion.
+//
+// Link loss: while the sink is open and playing but no headphones are connected and no
+// reconnect is pending, BT_REMOTE_LINK_DOWN asks the app to pause (the position would freeze
+// with the player still "playing": no auto power-off, state saves every 30 s).
+//
 // Threads: Bluedroid calls our callbacks in its own tasks. The callbacks copy what they need
 // into a message and post it to one worker task, which owns the state machine; the public
 // functions post commands to the same queue. Getters read the state under s_bt.lock.
@@ -11,12 +21,14 @@
 // not yet tested with real headphones.
 #include "sdkconfig.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "audio_out.h"
 #include "bt_devices.h"
 #include "bt_internal.h"
+#include "bt_volume.h"
 #include "core/base.h"
 #include "core/events.h"
 #include "sbc_info.h"
@@ -89,6 +101,9 @@ _Static_assert(SBC_CIE_ALLOC_LOUDNESS == ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS, "C
 #define STACK_OP_TIMEOUT_MS 3000
 #define DISCONNECT_WAIT_MS 3000
 #define TL_COUNT 16                   // AVRCP transaction labels 0..15
+#define ABS_VOLUME_ACK_MS 2000        // SetAbsoluteVolume without an answer: send again
+#define ABS_VOLUME_TRIES 3            // then keep the sink's own attenuation
+#define LINK_DOWN_PAUSE_MS 1000       // open and playing without a link this long: pause
 
 static const uint32_t k_reconnect_delay_ms[] = {3000, 5000, 10000, 20000, 30000, 60000};
 
@@ -224,8 +239,19 @@ static struct {
     uint16_t sink_delay_ms;
 
     bool ct_connected;
-    bool abs_volume;
+    bool abs_volume;           // the headphones support absolute volume (notification caps)
     uint8_t remote_volume;
+    bool abs_active;           // they apply our volume: the sink plays at 0 dB
+    bool abs_pending;          // SetAbsoluteVolume sent, no answer yet
+    bool abs_sent_valid;
+    uint8_t abs_sent;          // last volume sent to or reported by the headphones
+    uint8_t abs_tries;
+    int64_t abs_sent_us;
+
+    bool have_prev_peer;       // headphones of the last connection (the FIFO audio was made for them)
+    uint8_t prev_peer[6];
+    int64_t stall_since_us;    // sink open and playing without a link since, 0 = not stalled
+    bool stall_reported;
     uint8_t tl;
     bool tg_play_status_registered;
 
@@ -246,6 +272,17 @@ static struct {
 } s_bt;
 
 static int64_t now_us(void) { return esp_timer_get_time(); }
+
+// Player volume as last handed to the sink (audio task writes, worker reads), in 1/100 dB.
+#define WANT_NONE INT32_MIN
+static _Atomic int32_t s_want_cdb = WANT_NONE;
+static atomic_bool s_abs_active;  // mirror of s_bt.abs_active for the audio task
+
+static int32_t cdb_from_db(float db) {
+    if (!(db > -120.0f)) return -12000;  // mute, -inf
+    if (db > 0.0f) db = 0.0f;
+    return (int32_t)lroundf(db * 100.0f);
+}
 
 static void set_media(media_state_t m) {
     s_bt.media = m;
@@ -434,7 +471,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
             copy_bytes_name(m.u.named.name, p->auth_cmpl.device_name,
                             strnlen((const char *)p->auth_cmpl.device_name, ESP_BT_GAP_MAX_BDNAME_LEN));
             break;
-#if CONFIG_BT_SSP_ENABLED
+        // SSP is on at run time (esp_bluedroid_config_t.ssp_en, IDF 6.x has no Kconfig switch
+        // for it any more): without these replies every pairing would time out.
         case ESP_BT_GAP_CFM_REQ_EVT:
             // We declare NoInputNoOutput, so SSP runs "just works": accept.
             esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda, true);
@@ -443,7 +481,6 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
             // Passkey entry is impossible without a keyboard on our side.
             esp_bt_gap_ssp_passkey_reply(p->key_req.bda, false, 0);
             return;
-#endif
         case ESP_BT_GAP_PIN_REQ_EVT: {
             // Legacy pairing (pre-2.1 headphones): the near-universal fixed PIN 0000.
             esp_bt_pin_code_t pin;
@@ -677,6 +714,74 @@ static void schedule_retry(void) {
     s_bt.next_attempt_us = now_us() + (int64_t)k_reconnect_delay_ms[i] * 1000;
 }
 
+// ---------------------------------------------------------------- volume ----
+
+static void volume_reset_abs(void) {
+    s_bt.abs_active = false;
+    s_bt.abs_pending = false;
+    s_bt.abs_sent_valid = false;
+    s_bt.abs_tries = 0;
+}
+
+// Worker: bring the headphones' absolute volume and the sink gain in line with the player
+// volume. Called after every volume-related event and from the periodic tick.
+static void volume_sync(void) {
+    int32_t cdb = atomic_load(&s_want_cdb);
+    if (cdb == WANT_NONE) return;  // the player has not set a volume yet
+    float db = (float)cdb / 100.0f;
+    bool abs = s_bt.connected && s_bt.ct_connected && s_bt.abs_volume;
+    if (!abs) volume_reset_abs();
+#if BT_AUDIO_AVRCP
+    if (abs) {
+        uint8_t v = bt_audio_volume_from_db(db);
+        int64_t now = now_us();
+        bool unanswered = s_bt.abs_pending && now - s_bt.abs_sent_us > (int64_t)ABS_VOLUME_ACK_MS * 1000;
+        bool give_up = unanswered && ++s_bt.abs_tries >= ABS_VOLUME_TRIES;
+        if (give_up && !s_bt.abs_active) {
+            // Never acknowledged: keep attenuating in the sink (the safe side if they did apply it).
+            ESP_LOGW(TAG, "absolute volume not acknowledged: the player attenuates itself");
+            s_bt.abs_volume = false;
+            volume_reset_abs();
+        } else if (give_up) {
+            // They took absolute volume before and stopped answering: stop asking until the
+            // player volume changes again.
+            s_bt.abs_pending = false;
+            s_bt.abs_tries = 0;
+        } else if (!s_bt.abs_sent_valid || v != s_bt.abs_sent || unanswered) {
+            if (esp_avrc_ct_send_set_absolute_volume_cmd(next_tl(), v) == ESP_OK) {
+                s_bt.abs_sent = v;
+                s_bt.abs_sent_valid = true;
+                s_bt.abs_pending = true;
+                s_bt.abs_sent_us = now;
+            }
+        }
+    }
+#endif
+    // Until the headphones acknowledged absolute volume the sink attenuates itself.
+    bool active = s_bt.abs_active && s_bt.abs_volume;
+    atomic_store(&s_abs_active, active);
+    bt_sink_set_gain_db(active ? 0.0f : db);
+}
+
+#if BT_AUDIO_AVRCP
+// The headphones' own volume changed (their buttons): it becomes the player volume.
+static void remote_volume_changed(uint8_t v, bool proves_abs) {
+    s_bt.remote_volume = v;
+    if (proves_abs && s_bt.abs_volume) {
+        s_bt.abs_sent = v;  // they are at v now: nothing to send back
+        s_bt.abs_sent_valid = true;
+        s_bt.abs_pending = false;
+        s_bt.abs_tries = 0;
+        s_bt.abs_active = true;
+    }
+    // Take it as the wanted volume right away, so volume_sync() does not push the old one
+    // back before the player (which may clamp it to its limit) answers.
+    atomic_store(&s_want_cdb, cdb_from_db(bt_audio_volume_to_db(v)));
+    emit_remote(BT_REMOTE_VOLUME_ABS, v);
+    volume_sync();
+}
+#endif
+
 static void on_connected(const esp_a2d_cb_param_t *p) {
     s_bt.connected = true;
     s_bt.connecting = false;
@@ -697,6 +802,13 @@ static void on_connected(const esp_a2d_cb_param_t *p) {
     char addr_str[18];
     bt_addr_format(s_bt.peer, addr_str);
     core_strlcpy(s_bt.peer_name, name ? name : addr_str, sizeof s_bt.peer_name);
+    // Audio still queued for other headphones was made at their gain (0 dB when they had
+    // absolute volume): drop it rather than play it at full level on these.
+    if (s_bt.have_prev_peer && !addr_eq(s_bt.prev_peer, s_bt.peer)) bt_sink_discard();
+    memcpy(s_bt.prev_peer, s_bt.peer, 6);
+    s_bt.have_prev_peer = true;
+    volume_reset_abs();
+    volume_sync();
 
     bt_device_rec_t *rec = bt_devices_get(&s_bt.store, s_bt.peer);
     if (rec) {
@@ -726,6 +838,7 @@ static void on_disconnected(const esp_a2d_cb_param_t *p) {
     s_bt.ct_connected = false;
     s_bt.abs_volume = false;
     s_bt.tg_play_status_registered = false;
+    volume_sync();  // the sink attenuates again
 
     if (s_bt.pending_connect && s_bt.want_connect) {
         // Switching to another device: connect right away.
@@ -869,6 +982,8 @@ static void handle_ct(uint16_t event, esp_avrc_ct_cb_param_t *p) {
         case ESP_AVRC_CT_CONNECTION_STATE_EVT:
             s_bt.ct_connected = p->conn_stat.connected;
             s_bt.abs_volume = false;
+            volume_reset_abs();
+            volume_sync();
             if (s_bt.ct_connected) esp_avrc_ct_send_get_rn_capabilities_cmd(next_tl());
             break;
         case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT: {
@@ -877,16 +992,24 @@ static void handle_ct(uint16_t event, esp_avrc_ct_cb_param_t *p) {
                                                                  ESP_AVRC_RN_VOLUME_CHANGE);
             ESP_LOGI(TAG, "AVRCP absolute volume %s", s_bt.abs_volume ? "supported" : "not supported");
             register_volume_notification();
+            volume_reset_abs();
+            volume_sync();  // first SetAbsoluteVolume with the player volume
             break;
         }
         case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
             if (p->change_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
-                s_bt.remote_volume = p->change_ntf.event_parameter.volume & 0x7F;
-                emit_remote(BT_REMOTE_VOLUME_ABS, s_bt.remote_volume);
+                remote_volume_changed(p->change_ntf.event_parameter.volume & 0x7F, true);
                 register_volume_notification();  // notifications are one-shot
             }
             break;
-        case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT: s_bt.remote_volume = p->set_volume_rsp.volume & 0x7F; break;
+        case ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT:
+            // Accepted: from now on the headphones apply the volume and the sink plays at 0 dB.
+            s_bt.remote_volume = p->set_volume_rsp.volume & 0x7F;
+            s_bt.abs_pending = false;
+            s_bt.abs_tries = 0;
+            s_bt.abs_active = s_bt.abs_volume;
+            volume_sync();
+            break;
         default: break;
     }
 }
@@ -912,8 +1035,8 @@ static void handle_tg(uint16_t event, esp_avrc_tg_cb_param_t *p) {
             break;
         }
         case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT:
-            s_bt.remote_volume = p->set_abs_vol.volume & 0x7F;
-            emit_remote(BT_REMOTE_VOLUME_ABS, s_bt.remote_volume);
+            // The remote sets our volume (unusual for headphones): take it as the player volume.
+            remote_volume_changed(p->set_abs_vol.volume & 0x7F, false);
             break;
         case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT:
             if (p->reg_ntf.event_id == ESP_AVRC_RN_PLAY_STATUS_CHANGE) {
@@ -1091,12 +1214,21 @@ static void cmd_forget(const uint8_t *addr) {
     }
 }
 
-static void cmd_volume(uint8_t vol) {
-#if BT_AUDIO_AVRCP
-    if (s_bt.ct_connected && s_bt.abs_volume) esp_avrc_ct_send_set_absolute_volume_cmd(next_tl(), vol & 0x7F);
-#else
-    (void)vol;
-#endif
+static void link_watch(int64_t now) {
+    // Playing into a stream nobody drains: no link, and no reconnect left to wait for.
+    bool stalled = s_bt.sink_open && !s_bt.sink_paused && !s_bt.connected && !s_bt.connecting && !s_bt.want_connect;
+    if (!stalled) {
+        s_bt.stall_since_us = 0;
+        s_bt.stall_reported = false;
+        return;
+    }
+    if (!s_bt.stall_since_us) {
+        s_bt.stall_since_us = now ? now : 1;
+    } else if (!s_bt.stall_reported && now - s_bt.stall_since_us >= (int64_t)LINK_DOWN_PAUSE_MS * 1000) {
+        s_bt.stall_reported = true;
+        ESP_LOGI(TAG, "no headphones connected: pausing the player");
+        emit_remote(BT_REMOTE_LINK_DOWN, 0);
+    }
 }
 
 // ----------------------------------------------------------------- worker ----
@@ -1125,7 +1257,7 @@ static void handle_msg(bt_msg_t *m) {
         case MSG_CMD_CONNECT: cmd_connect(m->u.addr); break;
         case MSG_CMD_DISCONNECT: cmd_disconnect(); break;
         case MSG_CMD_SCAN: cmd_scan(m->u.flag); break;
-        case MSG_CMD_VOLUME: cmd_volume(m->u.volume); break;
+        case MSG_CMD_VOLUME: volume_sync(); break;
         case MSG_CMD_FORGET: cmd_forget(m->u.addr); break;
         case MSG_CMD_SINK_OPEN:
             s_bt.sink_open = m->u.flag;
@@ -1151,6 +1283,8 @@ static void handle_msg(bt_msg_t *m) {
 
 static void periodic(void) {
     int64_t now = now_us();
+    link_watch(now);
+    volume_sync();  // resends, and the sink gain after any missed message
     // Connection attempts (user request or automatic reconnect).
     if (s_bt.want_connect && !s_bt.connected) {
         if (s_bt.connecting && now >= s_bt.next_attempt_us) {
@@ -1324,10 +1458,8 @@ static int profiles_up(void) {
     cod.service = ESP_BT_COD_SRVC_AUDIO;
     esp_bt_gap_set_cod(cod, ESP_BT_INIT_COD);
 
-#if CONFIG_BT_SSP_ENABLED
-    esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;  // "just works"
+    esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;  // "just works" (SSP is on: bcfg.ssp_en)
     esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &iocap, sizeof iocap);
-#endif
     esp_bt_pin_code_t pin;
     memset(pin, 0, sizeof pin);
     esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, pin);
@@ -1393,6 +1525,8 @@ int bt_audio_init(const bt_audio_config_t *cfg) {
     return CORE_EUNSUPPORTED;
 #endif
     memset(&s_bt, 0, sizeof s_bt);
+    atomic_store(&s_want_cdb, WANT_NONE);
+    atomic_store(&s_abs_active, false);
     s_bt.allow_xq = cfg->allow_sbc_xq;
     s_bt.auto_reconnect = cfg->auto_reconnect;
     core_strlcpy(s_bt.device_name, cfg->device_name && *cfg->device_name ? cfg->device_name : "Player",
@@ -1637,7 +1771,21 @@ void bt_audio_forget(const char *addr) {
     post_cmd(MSG_CMD_FORGET, a, false, 0);
 }
 
-void bt_audio_set_volume(uint8_t vol_0_127) { post_cmd(MSG_CMD_VOLUME, NULL, false, vol_0_127 & 0x7F); }
+void bt_core_volume(float db) {
+    if (isnan(db)) return;
+    atomic_store(&s_want_cdb, cdb_from_db(db));
+    // Attenuate at once unless the headphones apply the volume: the next write must not go
+    // out louder than asked while the worker catches up.
+    if (!atomic_load(&s_abs_active)) bt_sink_set_gain_db(db);
+    QueueHandle_t q = s_bt.queue;
+    if (!s_bt.initialized || !q) return;
+    bt_msg_t m;
+    memset(&m, 0, sizeof m);
+    m.type = MSG_CMD_VOLUME;
+    xQueueSend(q, &m, 0);  // the audio task never waits; the periodic tick catches up
+}
+
+void bt_audio_set_volume(uint8_t vol_0_127) { bt_core_volume(bt_audio_volume_to_db(vol_0_127 & 0x7F)); }
 
 int bt_audio_set_xq_allowed(const char *addr, bool allowed) {
     uint8_t a[6];
@@ -1699,6 +1847,7 @@ int bt_audio_set_xq_allowed(const char *addr, bool allowed) {
 }
 void bt_core_sink_open(bool open) { (void)open; }
 void bt_core_sink_paused(bool paused) { (void)paused; }
+void bt_core_volume(float db) { (void)db; }
 void bt_core_describe(char *out, size_t out_size) {
     if (out && out_size) out[0] = '\0';
 }

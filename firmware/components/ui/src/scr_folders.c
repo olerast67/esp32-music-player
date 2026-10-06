@@ -3,8 +3,8 @@
 // playlists and CUE sheets. "Play folder" queues the audio files of this folder.
 #include "ui_priv.h"
 
-#define FOLDER_MAX_ENTRIES 2000
-#define FOLDER_PLAY_MAX 1000
+#define FOLDER_MAX_ENTRIES 2000  // listing limit (RAM); a longer folder gets a note row
+#define FOLDER_PLAY_MAX 1000     // files queued at once: a window around the chosen one
 
 typedef struct {
     char path[CORE_PATH_MAX];
@@ -12,6 +12,7 @@ typedef struct {
     uint32_t header;  // 1 when the folder has audio files ("Play folder")
     uint32_t audio;
     bool failed;
+    bool truncated;   // the folder has more entries than the listing holds
     ui_title_t title;
     ui_list_t list;
     lv_obj_t *empty;
@@ -28,6 +29,7 @@ static void load(folder_st_t *st) {
     st->failed = st->l == NULL;
     st->audio = 0;
     uint32_t n = st->l ? fs_listing_count(st->l) : 0;
+    st->truncated = n >= FOLDER_MAX_ENTRIES;  // fs_list_dir stops reading at the limit
     for (uint32_t i = 0; i < n; i++) {
         const fs_entry_t *e = fs_listing_get(st->l, i);
         if (e && e->type == FS_ENTRY_AUDIO) st->audio++;
@@ -54,6 +56,14 @@ static void f_fill(void *user, uint32_t index, ui_row_t *row) {
         row->flags = UI_ROWF_ACCENT_TEXT;
         core_strlcpy(row->text, tr(TR_PLAY_FOLDER), sizeof row->text);
         tr_count(TR_FILES_FMT, st->audio, row->value, sizeof row->value);
+        return;
+    }
+    if (st->truncated && index == st->header + entry_count(st)) {
+        // Say that files are missing rather than show an arbitrary part as the whole folder.
+        row->icon = ICON_WARNING;
+        row->flags = UI_ROWF_DIM;
+        core_strlcpy(row->text, tr(TR_FOLDER_TRUNCATED), sizeof row->text);
+        snprintf(row->value, sizeof row->value, "%u+", (unsigned)FOLDER_MAX_ENTRIES);
         return;
     }
     const fs_entry_t *e = entry(st, index);
@@ -118,7 +128,7 @@ static void f_build(ui_screen_t *s, lv_obj_t *root) {
         return;
     }
     st->empty = NULL;
-    st->list.count = n;
+    st->list.count = n + (st->truncated ? 1u : 0u);
     ui_list_build(&st->list, root, 0, UI_TITLE_H, UI_WIDTH);
 }
 
@@ -131,25 +141,34 @@ static void f_unbuild(ui_screen_t *s) {
 
 static void f_close(ui_screen_t *s) { unload(s->st); }
 
-// Queue the audio files of this folder, starting with the given file (NULL = first).
+// Queue the audio files of this folder, starting with the given file (NULL = first). A
+// folder with more than FOLDER_PLAY_MAX files queues the window around that file.
 static void play_folder(folder_st_t *st, const char *start_name, bool enqueue, bool play_next) {
     if (!st->l || st->audio == 0) return;
+    uint32_t count = fs_listing_count(st->l), chosen = 0, k = 0;
+    for (uint32_t i = 0; start_name && i < count; i++) {
+        const fs_entry_t *e = fs_listing_get(st->l, i);
+        if (!e || e->type != FS_ENTRY_AUDIO) continue;
+        if (strcmp(e->name, start_name) == 0) {
+            chosen = k;
+            break;
+        }
+        k++;
+    }
     uint32_t max = st->audio < FOLDER_PLAY_MAX ? st->audio : FOLDER_PLAY_MAX;
-    char (*paths)[CORE_PATH_MAX] = core_malloc(max * sizeof *paths);
+    uint32_t first = ui_window_start(st->audio, chosen, max);
     queue_item_t *items = core_calloc(max, sizeof(queue_item_t));
-    if (!paths || !items) {
-        core_free(paths);
-        core_free(items);
-        return;
+    if (!items) return;
+    uint32_t n = 0;
+    k = 0;
+    for (uint32_t i = 0; i < count && n < max; i++) {
+        const fs_entry_t *e = fs_listing_get(st->l, i);
+        if (!e || e->type != FS_ENTRY_AUDIO) continue;
+        if (k++ < first) continue;
+        items[n].track_id = LIB_ID_NONE;
+        if (core_path_join(items[n].path, sizeof items[n].path, st->path, e->name) == CORE_OK) n++;
     }
-    uint32_t n = fs_listing_audio_paths(st->l, st->path, paths, max);
-    if (n > max) n = max;
-    uint32_t start = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        items[i].track_id = LIB_ID_NONE;
-        core_strlcpy(items[i].path, paths[i], sizeof items[i].path);
-        if (start_name && strcmp(core_path_basename(paths[i]), start_name) == 0) start = i;
-    }
+    uint32_t start = chosen >= first ? chosen - first : 0;
     if (enqueue) {
         player_t *p = ui_player();
         if (p && n) {
@@ -159,7 +178,6 @@ static void play_folder(folder_st_t *st, const char *start_name, bool enqueue, b
     } else if (n) {
         ui_play_items(items, n, start, false);
     }
-    core_free(paths);
     core_free(items);
 }
 

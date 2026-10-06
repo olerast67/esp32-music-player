@@ -6,7 +6,7 @@ Everything below is under a permissive license that allows closed and open redis
 
 | Component | Version | Where | License | Source |
 |---|---|---|---|---|
-| ESP-IDF | v6.1 | build framework, drivers, FreeRTOS, Bluedroid (A2DP, AVRCP), Wi-Fi, lwIP, FatFs, `esp_lcd`, `esp_http_server`, `app_update` (OTA) | Apache-2.0; bundled parts under MIT, BSD-3-Clause and other permissive licenses, see [Copyrights and Licenses](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/COPYRIGHT.html) | [espressif/esp-idf](https://github.com/espressif/esp-idf) |
+| ESP-IDF | v6.1 | build framework, drivers, FreeRTOS, Bluedroid (A2DP, AVRCP), Wi-Fi, lwIP, FatFs, `esp_lcd`, `esp_http_server`, `app_update` (OTA) | Apache-2.0; linked parts under other licenses: lwIP, wpa_supplicant, TLSF (BSD-3-Clause), FreeBSD net80211 in the Wi-Fi library, UBSAN hooks (BSD-2-Clause), the OpenBSD-derived SD/MMC driver (ISC), FatFs (ChaN's BSD-style license), FreeRTOS, Xtensa HAL, http_parser (MIT), picolibc (BSD-style licenses of many authors); all of ESP-IDF's list is in [Copyrights and Licenses](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/COPYRIGHT.html) | [espressif/esp-idf](https://github.com/espressif/esp-idf) |
 | Wi-Fi, Bluetooth and PHY libraries | shipped with ESP-IDF | binary `.a` files of the radio stacks | Apache-2.0 (object code only) | [esp32-wifi-lib](https://github.com/espressif/esp32-wifi-lib), [esp32-bt-lib](https://github.com/espressif/esp32-bt-lib) |
 | espressif/mdns | 1.13.1 (`^1.8.0` in `firmware/components/net/idf_component.yml`) | `player.local` name in Wi-Fi mode | Apache-2.0 | [ESP Component Registry](https://components.espressif.com/components/espressif/mdns) |
 | LVGL | 9.6.0 (`~9.6.0` in `firmware/components/ui/idf_component.yml`) | user interface | MIT | [lvgl/lvgl](https://github.com/lvgl/lvgl) |
@@ -47,4 +47,6 @@ The DAC driver for CS43131 and CS43198 (`firmware/components/audio_out/src/cs431
 
 ## Binary releases
 
-A firmware image contains the components from the first table. Their notices are collected in [NOTICE](NOTICE), and the device shows the license texts in "Settings → About → Licenses". Anyone who redistributes the firmware binary has to keep NOTICE and the license texts with it.
+A firmware image contains the components from the first table. Their notices are collected in [NOTICE](NOTICE), including the full BSD, ISC and FatFs notices of the ESP-IDF parts, and the device shows NOTICE with the license texts in "Settings → About → Licenses". The notice list of picolibc (`COPYING.picolibc` in ESP-IDF, about 240 KB) is too long for NOTICE and the on-device viewer: `tools/release/make_release.py licenses` joins NOTICE, the license texts and that list into `esp32-music-player-<version>-licenses.txt`. Every release carries this file, and the web flasher page links it as `licenses.txt`.
+
+Anyone who redistributes the firmware binary has to keep that license file (or NOTICE, the license texts and `COPYING.picolibc`) with it.

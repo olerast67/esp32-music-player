@@ -38,8 +38,8 @@
 <text x="832" y="634" font-size="12" text-anchor="start" fill="#1f2328" font-weight="bold">IO27</text>
 <circle cx="820" cy="660" r="4" fill="#ffffff" stroke="#1b7c83" stroke-width="2"/>
 <text x="832" y="664" font-size="12" text-anchor="start" fill="#1f2328" font-weight="bold">IO14</text>
-<circle cx="820" cy="690" r="4" fill="#ffffff" stroke="#1a7f37" stroke-width="2"/>
-<text x="832" y="694" font-size="12" text-anchor="start" fill="#1f2328" font-weight="bold">IO12</text>
+<circle cx="820" cy="690" r="4" fill="#ffffff" stroke="#8c959f" stroke-width="2"/>
+<text x="832" y="694" font-size="12" text-anchor="start" fill="#8c959f" font-weight="normal">IO12 (keep free)</text>
 <circle cx="820" cy="720" r="4" fill="#ffffff" stroke="#1f2328" stroke-width="2"/>
 <text x="832" y="724" font-size="12" text-anchor="start" fill="#1f2328" font-weight="bold">GND</text>
 <circle cx="820" cy="750" r="4" fill="#ffffff" stroke="#1b7c83" stroke-width="2"/>
@@ -262,9 +262,7 @@
 <circle cx="190" cy="620" r="4" fill="#ffffff" stroke="#6e7781" stroke-width="2"/>
 <text x="182" y="624" font-size="11" text-anchor="end" fill="#1f2328" font-weight="bold">R  (R)</text>
 <polyline points="190,620 236,620" fill="none" stroke="#6e7781" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="170" cy="496" r="4" fill="#ffffff" stroke="#bf3989" stroke-width="2"/>
-<text x="176" y="488" font-size="11" text-anchor="start" fill="#1f2328" font-weight="bold">DET</text>
-<polyline points="820,420 170,420 170,496" fill="none" stroke="#bf3989" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="820,420 200,420" fill="none" stroke="#bf3989" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="240" y="414" font-size="11" text-anchor="start" fill="#bf3989" font-weight="normal">IO39</text>
 <circle cx="200" cy="420" r="4.2" fill="#bf3989"/>
 <polyline points="200,420 200,371.0" fill="none" stroke="#1f2328" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
@@ -274,9 +272,11 @@
 <polyline points="200,350 200,336" fill="none" stroke="#cf222e" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="184.7" y="316" width="30.6" height="20" rx="10" fill="#ffffff" stroke="#cf222e" stroke-width="1.8"/>
 <text x="200" y="330" font-size="12" text-anchor="middle" fill="#cf222e" font-weight="bold">3V3</text>
-<text x="40" y="700" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">DET closes to GND with a plug in.</text>
-<text x="40" y="715" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">No detect switch: keep the 10k</text>
-<text x="40" y="730" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">pull-up, the input must not float.</text>
+<polyline points="200,420 186,420" fill="none" stroke="#bf3989" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="126.6" y="410" width="59.4" height="20" rx="10" fill="#ffffff" stroke="#bf3989" stroke-width="1.8"/>
+<text x="156.29999999999998" y="424" font-size="12" text-anchor="middle" fill="#bf3989" font-weight="bold">EXP INT</text>
+<text x="40" y="700" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Detect contact: free, Lite has</text>
+<text x="40" y="715" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">no headphone detect.</text>
 <rect x="430" y="366" width="210" height="46" rx="8" fill="#ffffff" stroke="#bf3989" stroke-width="1.5" stroke-dasharray="6 4"/>
 <text x="440" y="384" font-size="11" text-anchor="start" fill="#bf3989" font-weight="normal">optional: 100k/100k from BAT+</text>
 <text x="440" y="399" font-size="11" text-anchor="start" fill="#bf3989" font-weight="normal">only without MAX17048</text>
@@ -292,10 +292,11 @@
 <text x="612" y="834" font-size="12" text-anchor="end" fill="#1f2328" font-weight="bold">DT</text>
 <polyline points="820,480 700,480 700,830 620,830" fill="none" stroke="#1a7f37" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="630" y="825" font-size="11" text-anchor="start" fill="#1a7f37" font-weight="normal">IO35</text>
-<circle cx="620" cy="860" r="4" fill="#ffffff" stroke="#1a7f37" stroke-width="2"/>
+<circle cx="620" cy="860" r="4" fill="#ffffff" stroke="#9a6700" stroke-width="2"/>
 <text x="612" y="864" font-size="12" text-anchor="end" fill="#1f2328" font-weight="bold">SW</text>
-<polyline points="820,690 715,690 715,860 620,860" fill="none" stroke="#1a7f37" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="630" y="855" font-size="11" text-anchor="start" fill="#1a7f37" font-weight="normal">IO12</text>
+<polyline points="620,860 634,860" fill="none" stroke="#9a6700" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="634" y="850" width="52.2" height="20" rx="10" fill="#ffffff" stroke="#9a6700" stroke-width="1.8"/>
+<text x="660.1" y="864" font-size="12" text-anchor="middle" fill="#9a6700" font-weight="bold">ENC SW</text>
 <circle cx="470" cy="920" r="4" fill="#ffffff" stroke="#cf222e" stroke-width="2"/>
 <circle cx="530" cy="920" r="4" fill="#ffffff" stroke="#1f2328" stroke-width="2"/>
 <text x="470" y="912" font-size="12" text-anchor="middle" fill="#1f2328" font-weight="bold">+</text>
@@ -308,9 +309,9 @@
 <line x1="524" y1="936" x2="536" y2="936" stroke="#1f2328" stroke-width="2"/>
 <line x1="527" y1="940" x2="533" y2="940" stroke="#1f2328" stroke-width="2"/>
 <text x="440" y="812" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">+ to 3V3, never 5 V.</text>
-<text x="440" y="827" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Remove the SW pull-up</text>
-<text x="440" y="842" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">(R1) if fitted: IO12</text>
-<text x="440" y="857" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">must be low at boot.</text>
+<text x="440" y="827" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">SW goes to PCF8574 P7.</text>
+<text x="440" y="842" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Keep IO12 unconnected:</text>
+<text x="440" y="857" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">it sets flash voltage.</text>
 <rect x="1262" y="326" width="190" height="304" rx="8" fill="#f6f8fa" stroke="#59636e" stroke-width="1.5"/>
 <text x="1272" y="346" font-size="14" text-anchor="start" fill="#1f2328" font-weight="bold">PCF8574 module</text>
 <text x="1272" y="363" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">I2C 0x20, A0-A2 to GND</text>
@@ -333,7 +334,11 @@
 <line x1="1351" y1="642" x2="1369" y2="642" stroke="#1f2328" stroke-width="2"/>
 <line x1="1354" y1="646" x2="1366" y2="646" stroke="#1f2328" stroke-width="2"/>
 <line x1="1357" y1="650" x2="1363" y2="650" stroke="#1f2328" stroke-width="2"/>
-<text x="1410" y="622" font-size="11" text-anchor="middle" fill="#59636e" font-weight="normal">INT: free</text>
+<circle cx="1410" cy="630" r="4" fill="#ffffff" stroke="#bf3989" stroke-width="2"/>
+<text x="1410" y="622" font-size="11" text-anchor="middle" fill="#1f2328" font-weight="bold">INT</text>
+<polyline points="1410,630 1410,644" fill="none" stroke="#bf3989" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1380.3" y="644" width="59.4" height="20" rx="10" fill="#ffffff" stroke="#bf3989" stroke-width="1.8"/>
+<text x="1410" y="658" font-size="12" text-anchor="middle" fill="#bf3989" font-weight="bold">EXP INT</text>
 <circle cx="1452" cy="420" r="4" fill="#ffffff" stroke="#9a6700" stroke-width="2"/>
 <text x="1442" y="424" font-size="12" text-anchor="end" fill="#1f2328" font-weight="bold">P0</text>
 <polyline points="1452,420 1560,420" fill="none" stroke="#9a6700" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
@@ -407,9 +412,14 @@
 <line x1="1681" y1="608" x2="1699" y2="608" stroke="#1f2328" stroke-width="2"/>
 <line x1="1684" y1="612" x2="1696" y2="612" stroke="#1f2328" stroke-width="2"/>
 <line x1="1687" y1="616" x2="1693" y2="616" stroke="#1f2328" stroke-width="2"/>
-<text x="1470" y="610" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">6 push buttons 6×6 mm and a slide</text>
-<text x="1470" y="625" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">switch, each between Px and GND.</text>
-<text x="1470" y="640" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">HOLD on = contact closed.</text>
+<circle cx="1452" cy="602" r="4" fill="#ffffff" stroke="#9a6700" stroke-width="2"/>
+<text x="1442" y="606" font-size="12" text-anchor="end" fill="#1f2328" font-weight="bold">P7</text>
+<polyline points="1452,602 1466,602" fill="none" stroke="#9a6700" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="1466" y="592" width="52.2" height="20" rx="10" fill="#ffffff" stroke="#9a6700" stroke-width="1.8"/>
+<text x="1492.1" y="606" font-size="12" text-anchor="middle" fill="#9a6700" font-weight="bold">ENC SW</text>
+<text x="1470" y="646" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">6 push buttons 6×6 mm, the encoder</text>
+<text x="1470" y="661" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">push (P7) and HOLD, each between</text>
+<text x="1470" y="676" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Px and GND. HOLD on = closed.</text>
 <rect x="1262" y="680" width="190" height="130" rx="8" fill="#f6f8fa" stroke="#59636e" stroke-width="1.5"/>
 <text x="1272" y="700" font-size="14" text-anchor="start" fill="#1f2328" font-weight="bold">MAX17048 module</text>
 <text x="1272" y="717" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">fuel gauge, I2C 0x36</text>
@@ -521,7 +531,7 @@
 <polyline points="764,1200 778,1200" fill="none" stroke="#cf222e" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <rect x="778" y="1190" width="30.6" height="20" rx="10" fill="#ffffff" stroke="#cf222e" stroke-width="1.8"/>
 <text x="793.3" y="1204" font-size="12" text-anchor="middle" fill="#cf222e" font-weight="bold">3V3</text>
-<text x="24" y="1310" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Q1: P-MOSFET SOT-23 (AO3401, CJ2301). D1: Schottky 1 A (B5819W, SS14). R1: 100k gate pull-down.</text>
+<text x="24" y="1310" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">Q1: P-MOSFET SOT-23 (AO3401, CJ2301). D1: Schottky 1 A, 1N5819 (DO-41). R1: 100k gate pull-down.</text>
 <text x="24" y="1326" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">With USB plugged in, Q1 is off and the player runs from USB through D1 while the charger sees only the cell.</text>
 <text x="24" y="1342" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">U1: buck-boost 3.3 V module (TPS63020 class, full battery range) or an LDO with at most 0.25 V dropout</text>
 <text x="24" y="1358" font-size="12" text-anchor="start" fill="#59636e" font-weight="normal">at 500 mA (AP2112K-3.3 class). Every 3V3 label is U1 output; all grounds are one net.</text>
@@ -536,11 +546,11 @@
 <polyline points="1262,980 1298,980" fill="none" stroke="#bc4c00" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1310" y="984" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">I2C: IO21 SDA, IO22 SCL (PCF8574 0x20, MAX17048 0x36)</text>
 <polyline points="1262,1004 1298,1004" fill="none" stroke="#1a7f37" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1310" y="1008" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">encoder: IO34 CLK, IO35 DT, IO12 SW</text>
+<text x="1310" y="1008" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">encoder: IO34 CLK, IO35 DT (SW is a button on P7)</text>
 <polyline points="1262,1028 1298,1028" fill="none" stroke="#9a6700" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1310" y="1032" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">buttons and HOLD on the PCF8574, BOOT button = BACK</text>
+<text x="1310" y="1032" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">buttons, HOLD, encoder push on the PCF8574, BOOT = BACK</text>
 <polyline points="1262,1052 1298,1052" fill="none" stroke="#bf3989" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1310" y="1056" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">control: IO4 DAC mute, IO39 jack detect, IO36 battery ADC</text>
+<text x="1310" y="1056" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">control: IO4 DAC mute, IO39 expander INT, IO36 battery ADC</text>
 <polyline points="1262,1076 1298,1076" fill="none" stroke="#6e7781" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1310" y="1080" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">analog audio: DAC to amplifier to jack</text>
 <polyline points="1262,1100 1298,1100" fill="none" stroke="#cf222e" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
@@ -551,7 +561,8 @@
 <text x="1310" y="1152" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">ground</text>
 <text x="1262" y="1178" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">Pin order on modules differs between sellers:</text>
 <text x="1262" y="1194" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">wire by the names printed next to the pins.</text>
-<text x="1262" y="1210" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">Grey pins on the board stay unconnected. IO16 and</text>
-<text x="1262" y="1226" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">IO17 belong to the PSRAM, D0-D3, CMD, CLK to flash.</text>
-<text x="1262" y="1242" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">Rounded labels with the same name are one net.</text>
+<text x="1262" y="1210" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">Grey pins on the board stay unconnected. IO12 sets</text>
+<text x="1262" y="1226" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">the flash voltage at boot: nothing may pull it up.</text>
+<text x="1262" y="1242" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">IO16, IO17 belong to the PSRAM, D0-D3, CMD, CLK to flash.</text>
+<text x="1262" y="1258" font-size="12" text-anchor="start" fill="#1f2328" font-weight="normal">Rounded labels with the same name are one net.</text>
 </svg>

@@ -187,6 +187,11 @@ void overlay_letter_hide(void) {
 }
 
 bool overlay_letter_visible(void) { return O.letter && !lv_obj_is_hidden(O.letter); }
+bool overlay_hold_visible(void) { return O.hold && !lv_obj_is_hidden(O.hold); }
+
+const char *overlay_toast_text(void) {
+    return (O.toast && !lv_obj_is_hidden(O.toast)) ? lv_label_get_text(O.toast_text) : NULL;
+}
 
 static void expire(lv_obj_t *o, uint32_t *until, uint32_t now) {
     if (*until && (int32_t)(now - *until) >= 0) {

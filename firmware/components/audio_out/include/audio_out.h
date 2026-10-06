@@ -16,7 +16,12 @@ extern "C" {
 // ---------------------------------------------------------------- wired ----
 // Create the wired sink. i2c may be NULL when the DAC has no control bus (PCM5102A).
 // The sink owns the I2S channel while open; close() releases it (Bluetooth mode needs
-// the memory). DMA: 4 descriptors x 480 frames, 32-bit slots, APLL clock.
+// the memory). DMA: 4 descriptors x 480 frames, 32-bit slots, APLL clock. write() goes into
+// a PSRAM FIFO (CONFIG_PLAYER_WIRED_FIFO_MS at the current rate, allocated here) that a
+// feeder task (core 1, priority 21) moves into the DMA; buffered_frames() counts both.
+// pause(true) plays the DMA out, mutes and disables the I2S channel (light sleep possible);
+// pause(false) restarts the clocks, waits for the DAC to lock and unmutes. destroy() stops
+// the feeder and frees the FIFO: call it only after the player released the sink.
 audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_handle_t i2c);
 void wired_sink_destroy(audio_sink_t *sink);
 // DAC chip name for the "signal path" screen ("PCM5102A", "CS43131").
@@ -42,7 +47,9 @@ typedef enum {
     BT_REMOTE_PREV,
     BT_REMOTE_VOL_UP,
     BT_REMOTE_VOL_DOWN,
-    BT_REMOTE_VOLUME_ABS,  // value = 0..127 set on the headphones
+    BT_REMOTE_VOLUME_ABS,  // value = 0..127 set on the headphones (their own volume changed)
+    BT_REMOTE_LINK_DOWN,   // the sink is open and playing but no headphones are connected and no
+                           // reconnect is pending (switched off, out of range): pause the player
 } bt_remote_cmd_t;
 
 typedef void (*bt_remote_cb_t)(bt_remote_cmd_t cmd, int value, void *user);
@@ -64,9 +71,17 @@ int bt_audio_init(const bt_audio_config_t *cfg);
 void bt_audio_deinit(void);
 bool bt_audio_is_initialized(void);
 
-// Sink bound to the A2DP stream: accepts Q31 PCM at 44.1/48 kHz (the player resamples),
-// converts to 16-bit with TPDF dither and feeds the A2DP data callback from a PSRAM FIFO.
+// Sink bound to the A2DP stream: accepts Q31 PCM at 44.1 kHz (the player resamples),
+// converts to 16-bit with TPDF dither (SINK_CAP_DITHERS) and feeds the A2DP data callback
+// from a PSRAM FIFO. Volume (SINK_CAP_HW_VOLUME): headphones with AVRCP absolute volume get
+// the player volume as SetAbsoluteVolume and play at their own gain; for other headphones
+// the sink attenuates in its 16-bit conversion. Either way the player applies no software
+// volume, so nothing is attenuated twice.
 audio_sink_t *bt_audio_sink(void);
+// AVRCP absolute volume (0..127) <-> player volume (dB): 127 = 0 dB, 1..127 span 60 dB in
+// equal steps, 0 = mute. The same scale the sink uses to send the player volume.
+float bt_audio_volume_to_db(int v127);
+uint8_t bt_audio_volume_from_db(float db);
 
 void bt_audio_status(bt_status_t *out);
 void bt_audio_scan(bool start);                       // inquiry ~10 s; EV_BT_DEVICE_FOUND per device
@@ -74,7 +89,9 @@ uint32_t bt_audio_devices(bt_device_t *out, uint32_t max);
 int bt_audio_connect(const char *addr);
 void bt_audio_disconnect(void);
 void bt_audio_forget(const char *addr);               // remove bond and stored results
-void bt_audio_set_volume(uint8_t vol_0_127);          // AVRCP absolute volume (CT)
+// Set the output volume on the 0..127 scale, as if the player volume changed to
+// bt_audio_volume_to_db(vol). The sink does this itself from the player volume.
+void bt_audio_set_volume(uint8_t vol_0_127);
 
 // Diagnostics for the "signal path" screen and the telemetry log.
 typedef struct {

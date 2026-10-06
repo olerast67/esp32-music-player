@@ -33,6 +33,12 @@ bool app_version_tag_matches(const char *version, const char *board_tag) {
     return app_version_board_tag(version, tag, sizeof tag) && strcmp(tag, board_tag) == 0;
 }
 
+app_boot_action_t app_boot_action(bool pending_verify, const char *version, const char *board_tag) {
+    bool ok = app_version_tag_matches(version, board_tag);
+    if (pending_verify) return ok ? APP_BOOT_CONFIRM_LATER : APP_BOOT_ROLL_BACK;
+    return ok ? APP_BOOT_RUN : APP_BOOT_WRONG_TAG;
+}
+
 // ------------------------------------------------------------ image header ----
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -96,12 +102,6 @@ void app_dsp_config(const settings_t *s, bool sink_hw_volume, float volume_db, d
     if (out->eq.band_count > DSP_MAX_BANDS) out->eq.band_count = DSP_MAX_BANDS;
 }
 
-float app_bt_volume_to_db(int v127) {
-    if (v127 <= 0) return -100.0f;
-    if (v127 >= 127) return 0.0f;
-    return -60.0f + 60.0f * (float)v127 / 127.0f;
-}
-
 // ------------------------------------------------------------------- power ----
 static bool time_ge(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
 
@@ -131,6 +131,13 @@ void app_autooff_activity(app_autooff_t *a, uint32_t now_ms) {
 bool app_autooff_due(const app_autooff_t *a, uint32_t now_ms, uint16_t minutes) {
     if (!a || minutes == 0) return false;
     return now_ms - a->last_active_ms >= (uint32_t)minutes * 60000u;
+}
+
+bool app_autooff_hold(const app_autooff_hold_t *h) {
+    if (!h) return false;
+    if (h->usb_reader) return true;
+    if (!h->wifi_mode) return false;
+    return h->wifi_clients > 0 || h->wifi_starting || h->web_idle_ms < APP_WEB_IDLE_HOLD_MS;
 }
 
 #define BOOST_LOW_PCT 30u

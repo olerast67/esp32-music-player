@@ -284,6 +284,10 @@ TEST(fold_and_letters) {
     CHECK_EQ_INT(collate_index_letter("!!!", NULL), '#');
     CHECK_EQ_INT(collate_index_letter("你好", NULL), 0x4F60);
     CHECK_EQ_INT(collate_index_letter("їжак", NULL), 0x0418);  // И
+    // Decomposed "й" (macOS file names: и + U+0306) has the letter it sorts under.
+    CHECK_EQ_INT(collate_index_letter("\xD0\xB8\xCC\x86" "од", NULL), collate_index_letter("йод", NULL));
+    CHECK(collate_index_letter("\xD0\xB8\xCC\x86" "од", NULL) != collate_index_letter("игра", NULL));
+    CHECK_EQ_INT(collate_cmp_primary("\xD0\xB8\xCC\x86" "од", "йод", NULL), 0);
     CHECK(collate_letter_rank('#') < collate_letter_rank('A'));
     CHECK(collate_letter_rank('A') < collate_letter_rank('Z'));
     CHECK(collate_letter_rank('Z') < collate_letter_rank(0x0410));

@@ -106,6 +106,8 @@ core_stream_t *readahead_open(const char *path, void *user);  // player_config_t
 uint32_t readahead_level_permille(void);  // oldest open stream (the current track); 1000 when idle/EOF
 uint32_t readahead_open_count(void);
 void readahead_abort_all(void);           // card gone: fail pending and future reads
+// After readahead_abort_all(): wait until no card read is in flight. False on timeout.
+bool readahead_wait_quiet(uint32_t timeout_ms);
 void readahead_resume(void);              // card back
 typedef struct {
     uint32_t opens, fallbacks;            // streams served by the ring / plain file fallback
@@ -126,6 +128,9 @@ void storage_note_write(void);          // refresh free space soon
 void storage_report_io_error(void);     // card read failed: check presence now
 int storage_format(void);               // blocking (UI task, after confirmation)
 int storage_set_usb(bool usb);          // Pro: hand the card to the USB reader and back
+// Power off: stop card reads, unmount and stop the SD host; no mount happens afterwards.
+// The session state must be saved before.
+void storage_power_down(uint32_t timeout_ms);
 
 // ---- scan.c ------------------------------------------------------------------------
 extern volatile bool g_app_playing;     // app.c: the player last reported PLAYING
@@ -170,6 +175,10 @@ bool board_io_efuse_needed(void);       // Pro: show the eFuse screen
 void board_io_efuse_request(void);      // the user confirmed the eFuse screen (any task)
 void board_io_efuse_service(void);      // svc: burn when requested, report, reboot
 void board_io_service(uint32_t now_ms); // svc tick: USB card reader mode
+// Power off, after storage_power_down(): card supply off (its bus pins floating, so nothing
+// feeds the unpowered card), DAC held in reset, card mux on the ESP32 side. The expander
+// keeps these outputs through deep sleep.
+void board_io_prepare_sleep(void);
 
 // ---- model.c -----------------------------------------------------------------------
 const ui_model_t *app_ui_model(void);

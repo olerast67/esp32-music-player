@@ -465,7 +465,8 @@ static bool number_input(ui_screen_t *s, const ui_input_t *in) {
     number_st_t *st = s->st;
     switch (in->type) {
     case UI_IN_ROTATE: {
-        float v = st->d.value + (float)in->steps * st->d.step;
+        // Values apply live (gains, brightness): two steps per event at most, not the list speed.
+        float v = st->d.value + (float)ui_value_steps(in->steps, 2) * st->d.step;
         if (v < st->d.min) v = st->d.min;
         if (v > st->d.max) v = st->d.max;
         // Snap to the step grid to avoid float drift ("-5.9999").

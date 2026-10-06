@@ -204,7 +204,7 @@ static void m_storage(storage_status_t *out) {
     if (!F.card) return;
     out->total_bytes = 63864569856ull;   // "64 GB" card
     out->free_bytes = 22871838720ull;
-    core_strlcpy(out->fs_type, "exFAT", sizeof out->fs_type);
+    core_strlcpy(out->fs_type, "FAT32", sizeof out->fs_type);  // the firmware has no exFAT
 }
 
 static void m_system_info(system_info_t *out) {
@@ -286,8 +286,12 @@ static uint16_t rgb565(uint32_t r, uint32_t g, uint32_t b) {
 
 static uint32_t mix(uint32_t a, uint32_t b, uint32_t t, uint32_t max) { return (a * (max - t) + b * t) / max; }
 
+static uint32_t s_cover_loads;
+uint32_t fake_cover_loads(void) { return s_cover_loads; }
+
 static bool m_load_cover(const char *path, uint64_t offset, uint32_t size, uint16_t *out, uint16_t side) {
     (void)size;
+    s_cover_loads++;  // on the device each call reads and decodes a JPEG
     if (!path || !out || side == 0 || offset == 0) return false;
     char dir[CORE_PATH_MAX];
     core_path_dirname(path, dir, sizeof dir);
@@ -484,10 +488,14 @@ void fake_set_battery(uint8_t percent, bool charging) {
     core_event_post(&ev);
 }
 
+void fake_set_usb_power(bool on) { F.battery.usb_power = on; }
+
 void fake_set_card(bool mounted) {
     F.card = mounted;
     core_event_post_simple(EV_STORAGE, mounted ? 1 : 0, 0);
 }
+
+void fake_card_present(bool mounted) { F.card = mounted; }
 
 void fake_set_library_ready(bool ready) { F.library_ready = ready; }
 bool fake_power_off_requested(void) { return F.power_off; }

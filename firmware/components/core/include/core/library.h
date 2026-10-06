@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Music library index stored on the SD card (no LevelDB, no SQLite).
 //
-// Files in <db_dir> (default "/sdcard/.player/db"):
+// Files in <db_dir> (default "/sdcard/.player/db"), named after the snapshot generation
+// ("tracks-0a1b2c3d.bin"):
 //   tracks.bin   fixed-size records (path/title/artist/... as offsets into strings.bin)
 //   strings.bin  UTF-8 string pool
 //   *.idx        sorted uint32 arrays for each view (artists, albums, tracks, genres...)
 //   files.bin    path -> (size, mtime) for incremental rescans
-// A scan writes new files to "<db_dir>/tmp" and swaps them in atomically, so
-// readers keep working on the old snapshot while scanning. After a crash the
-// index is rebuilt from scratch. All queries are thread-safe (core locks).
+// A scan writes the files of a new generation next to the loaded one and swaps it in
+// atomically, so readers keep working on the old snapshot while scanning and never wait
+// for card writes at the swap. After a crash the last complete generation is used. All
+// queries are thread-safe (core locks).
 //
 // Memory: index arrays live in RAM (4 bytes per entry and view), records and
 // strings are read from the card through a small block cache.
@@ -63,11 +65,16 @@ typedef struct {
     const char *current_path; // valid only during the callback
 } lib_scan_progress_t;
 
-// Return false to cancel the scan. Called from the scanning thread.
+// Return false to cancel the scan. Called from the scanning thread: after every file, once
+// per folder while counting (files_seen = files_total = 0), at most every ~5 ms while the
+// index is sorted, and once at the end (current_path ""). current_path is never NULL.
 typedef bool (*lib_scan_cb_t)(const lib_scan_progress_t *p, void *user);
 
-// Scanner pacing: called between files; the platform may block here while the
-// audio buffer is low so indexing never causes dropouts.
+// Scanner pacing, called from the scanning thread: between files and folders (the platform
+// may block here while the audio buffer is low, so indexing never causes dropouts), and at
+// least every ~5 ms of pure CPU work (the sorts that finish a scan of a large library). A
+// platform whose scanning task runs above its idle task should let it run here (e.g.
+// sleep one tick when the last sleep is a few ms ago), or the task watchdog fires.
 typedef void (*lib_throttle_cb_t)(void *user);
 
 typedef struct library library_t;
@@ -99,6 +106,15 @@ uint32_t library_view_track_ids(library_t *lib, lib_view_t view, lib_id_t parent
 
 int library_get_track(library_t *lib, lib_id_t track_id, lib_track_t *out);
 lib_id_t library_find_path(library_t *lib, const char *path);  // LIB_ID_NONE if not indexed
+
+// Track ids belong to one snapshot of the index: a completed scan renumbers them. The
+// generation names the snapshot (0 = none); reading it takes no lock, so it is cheap to
+// poll. library_translate_ids() brings ids of snapshot *gen into the current one, in
+// place (LIB_ID_NONE for files that are gone), and sets *gen to the current generation.
+// It works for ids of the current or the previous snapshot; for older ones it returns
+// false and changes nothing, so holders of ids (the play queue) translate after every scan.
+uint32_t library_generation(const library_t *lib);
+bool library_translate_ids(library_t *lib, uint32_t *gen, lib_id_t *ids, uint32_t n);
 
 // Audiobook / long-file positions and simple bookmarks (stored in db_dir/positions.bin).
 int library_save_position(library_t *lib, const char *path, uint32_t position_ms);

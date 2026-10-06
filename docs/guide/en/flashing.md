@@ -19,13 +19,15 @@ Files are attached to the [releases](https://github.com/olerast67/esp32-music-pl
 
 The `-full.bin` image contains the bootloader, the partition table, the OTA data and the firmware. It does not work for Wi-Fi or card updates; those take the `-app.bin` file only.
 
+The `-full.bin` image is written from address `0x0` in one piece, and the gaps between its parts are filled with `0xFF` bytes. So every USB write, from the browser or with esptool, erases the NVS partition of the internal flash, which holds the Bluetooth pairing keys. Settings, the library, the queue and the headphone list `/.player/bt_devices.txt` live on the card and stay. After the write the player tries to reconnect to the last headphones, and that fails until they are paired again: open Bluetooth, long-press the headphones in the list, choose "Forget device", put the headphones into pairing mode and pick them in "Find headphones".
+
 Before flashing over USB, switch the battery off with the player's power switch. The DevKitC-VE accepts power from one source at a time, and USB powers it while flashing.
 
 ## From the browser
 
 Browser flashing uses ESP Web Tools in Chrome and Edge on a Windows, macOS or Linux computer. The ESP Web Tools page lists Firefox too; flashing from it has not been tested yet. Phones, iPhone and iPad cannot flash the board.
 
-The flashing page is published on GitHub Pages at `https://olerast67.github.io/esp32-music-player/` when Pages is enabled for the repository. If the page is not available, run it yourself:
+The flashing page is published on GitHub Pages at `https://olerast67.github.io/esp32-music-player/` when Pages is enabled for the repository. The settings it needs are listed in [web-flasher/README.md](../../../web-flasher/README.md): without a `v*` tag rule in the `github-pages` environment, a release does not update the page. If the page is not available, run it yourself:
 
 1. Download `esp32-music-player-0.1.0-web-flasher.zip` from the release and unpack it.
 2. Run `python -m http.server 8000` in the page folder.
@@ -35,7 +37,7 @@ On the page:
 
 1. Connect the board with a USB data cable.
 2. Press "Install Lite" or "Install Pro" and pick the port. On the DevKitC-VE it is called CP210x or USB to UART.
-3. The page offers to erase the whole flash. Accept for the first install; for an update you may decline.
+3. The page offers to erase the whole flash. Accept for the first install; for an update you may decline. The Bluetooth pairings are erased either way, see "Which file you need".
 4. Writing takes 1-2 minutes, then the board restarts.
 
 If no port shows up, install the CP210x driver from Silicon Labs on Windows and check the cable: charge-only cables carry no data.
@@ -49,7 +51,7 @@ Install esptool with `python -m pip install esptool`. esptool 5 spells commands 
 esptool --chip esp32 --port COM5 --baud 921600 write-flash 0x0 esp32-music-player-0.1.0-lite-full.bin
 ```
 
-A full erase before writing removes the Bluetooth pairings and the last crash dump:
+Writing the `-full.bin` already removes the Bluetooth pairings. A full erase before writing also removes the last crash dump: the dump partition is the last one in the flash layout, outside the image.
 
 ```bash
 esptool --chip esp32 --port COM5 erase-flash
@@ -85,7 +87,7 @@ The boot log goes to the USB port at 115200 baud. It shows the board name (`lite
 3. In the "System" section, under "Firmware update", choose the `-app.bin` file of your board and press "Install".
 4. The player writes the image into the second slot and restarts.
 
-Before writing, the player checks that the file is an ESP32 image of this project. It does not check the board, so a Pro image written to Lite starts with the Pro pin map: use the `-app.bin` of your board.
+Before writing, the player checks that the file is an ESP32 image of this project, built for this board. The image version ends with the board name, for example `0.2.0+lite`. The player does not write an image of the other board: the server answers 400 `this firmware is built for another board`, and the old firmware stays.
 
 The new firmware boots in verification mode. If it fails its self-test after the restart, the bootloader returns to the previous version. Run Wi-Fi updates on the charger: Wi-Fi mode draws 0.45-0.65 W by the research estimate.
 
@@ -93,7 +95,9 @@ The new firmware boots in verification mode. If it fails its self-test after the
 
 1. Copy the `-app.bin` file of your board into a folder `update` in the card root under the name `firmware.bin`, which gives `/update/firmware.bin`.
 2. Insert the card and restart the player.
-3. The player checks the image, writes it into the second slot and restarts into the new version.
+3. The player checks the image, writes it into the second slot and restarts into the new version. The installed file is renamed to `firmware.bin.done`.
+
+A file built for the other board, or unfit for another reason, is not installed. The player renames it to `firmware.bin.bad` and shows "The update file does not fit this player".
 
 Rollback after a failed self-test works as for Wi-Fi updates.
 

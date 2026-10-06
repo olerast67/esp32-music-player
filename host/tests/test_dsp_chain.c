@@ -278,6 +278,87 @@ TEST(bypass_to_active_no_click) {
     dsp_destroy(d);
 }
 
+// Runs x (frames, stereo) through dsp_process_out in chunks of `chunk` frames with room for
+// the drain; the output goes to out (room for frames + DSP_DRAIN_MAX). switch_at: after that
+// many input frames `cfg2` is applied. Returns the output frames; *bypass_from receives the
+// first input frame processed after the chain reported bypass.
+static uint32_t run_switch(dsp_t *d, const int32_t *x, uint32_t frames, uint32_t chunk, uint32_t switch_at,
+                           const dsp_config_t *cfg2, int32_t *out, uint32_t *bypass_from) {
+    static int32_t work[(1024 + DSP_DRAIN_MAX) * 2];
+    uint32_t n_out = 0;
+    *bypass_from = UINT32_MAX;
+    for (uint32_t done = 0; done < frames;) {
+        if (done == switch_at) dsp_configure(d, cfg2, FS, 2);
+        const uint32_t n = CORE_MIN(chunk, frames - done);
+        if (*bypass_from == UINT32_MAX && dsp_is_bypass(d) && done >= switch_at) *bypass_from = done;
+        memcpy(work, x + (size_t)done * 2, (size_t)n * 8);
+        uint32_t got = dsp_process_out(d, work, n, n + DSP_DRAIN_MAX);
+        memcpy(out + (size_t)n_out * 2, work, (size_t)got * 8);
+        n_out += got;
+        done += n;
+    }
+    n_out += dsp_process_out(d, work, 0, DSP_DRAIN_MAX);  // end of the stream
+    return n_out;
+}
+
+TEST(active_to_bypass_drains_delay) {
+    // The chain delays the audio by the limiter lookahead (lim_len - 1 = 47 frames at 48 kHz).
+    // Going back to bypass plays that delayed audio out: nothing is lost or repeated, and
+    // everything after the switch is bit-exact.
+    const uint32_t N = 24000, D = 47;
+    static int32_t x[24000 * 2], out[(24000 + DSP_DRAIN_MAX) * 2];
+    gen_sine(x, N, 2, 997.0, 0.5, 3, 0);
+    for (int variant = 0; variant < 2; variant++) {
+        dsp_t *d = dsp_create();
+        dsp_config_t c1 = base_cfg(), c2 = base_cfg();
+        if (variant == 0) {
+            // Volume -6 dB -> 0 dB: a 10 ms ramp, then bypass inside a chunk (drain after it).
+            c1.sw_volume = c2.sw_volume = true;
+            c1.volume_db = -6.0f;
+        } else {
+            // Crossfeed on a mono signal (exact identity) switched off: bypass at once, the
+            // drain goes before the next chunk.
+            c1.crossfeed_enabled = true;
+        }
+        dsp_configure(d, &c1, FS, 2);
+        CHECK(!dsp_is_bypass(d));
+        uint32_t bypass_from = 0;
+        const uint32_t n_out = run_switch(d, x, N, 512, 5120, &c2, out, &bypass_from);
+        CHECK_EQ_INT(n_out, N + D);  // the delay once, no frame dropped
+        CHECK(bypass_from < N);
+        for (uint32_t i = 0; i < D * 2; i++) CHECK_EQ_INT(out[i], 0);  // the delay line of a fresh stream
+        const double g0 = variant == 0 ? pow(10, -6.0 / 20) : 1.0;
+        uint64_t bad = 0, inexact = 0;
+        for (uint32_t i = 0; i < N; i++) {
+            for (uint32_t c = 0; c < 2; c++) {
+                const double v = out[(D + i) * 2 + c], r = x[i * 2 + c];
+                if (i >= bypass_from) {
+                    inexact += v != r;
+                } else {
+                    // Scaled by a gain between g0 and 1: never another sample.
+                    const double lo = CORE_MIN(g0 * r, r), hi = CORE_MAX(g0 * r, r);
+                    bad += v < lo - 512 || v > hi + 512;
+                }
+            }
+        }
+        CHECK_EQ_INT(bad, 0);
+        CHECK_EQ_INT(inexact, 0);
+        // Without room the delayed audio is dropped as before (dsp_process compatibility).
+        dsp_configure(d, &c1, FS, 2);
+        static int32_t y[512 * 2];
+        memcpy(y, x, sizeof y);
+        CHECK_EQ_INT(dsp_process_out(d, y, 512, 512), 512);
+        dsp_configure(d, &c2, FS, 2);
+        memcpy(y, x, sizeof y);
+        if (variant == 1) {
+            CHECK(dsp_is_bypass(d));
+            CHECK_EQ_INT(dsp_process_out(d, y, 512, 512), 512);
+            CHECK(memcmp(y, x, sizeof y) == 0);
+        }
+        dsp_destroy(d);
+    }
+}
+
 // ------------------------------------------------------------- ReplayGain ----
 static double rg_gain_of(dsp_t *d) {
     static int32_t x[2048];
@@ -622,5 +703,5 @@ TEST(reset_matches_fresh) {
 }
 
 TEST_MAIN(RUN(defaults_and_bypass) RUN(eq_processing_gain) RUN(preamp_and_state_kept) RUN(volume_ramp)
-              RUN(bypass_to_active_no_click) RUN(replaygain) RUN(limiter_never_exceeds_full_scale) RUN(crossfeed)
+              RUN(bypass_to_active_no_click) RUN(active_to_bypass_drains_delay) RUN(replaygain) RUN(limiter_never_exceeds_full_scale) RUN(crossfeed)
               RUN(dither_statistics) RUN(chain_dither) RUN(conversions) RUN(reset_matches_fresh))

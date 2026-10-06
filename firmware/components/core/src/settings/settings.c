@@ -16,6 +16,7 @@
 //     file). If power fails between the two, the next load and save use <path>.tmp.
 #include "core/settings.h"
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -549,13 +550,20 @@ static bool needs_quotes(const char *v) {
     return n > 0 && (is_blank(v[0]) || is_blank(v[n - 1]) || v[0] == '"');
 }
 
-static FILE *open_existing(const char *path, const char *tmp, bool *from_tmp) {
+// Opens path, else its .tmp (an interrupted save). *missing: neither exists (ENOENT); any
+// other failure (EIO, ENFILE, ENOMEM) means the file is there but unreadable right now.
+static FILE *open_existing(const char *path, const char *tmp, bool *from_tmp, bool *missing) {
     *from_tmp = false;
+    errno = 0;
     FILE *f = fopen(path, "rb");
+    bool gone = !f && errno == ENOENT;
     if (!f && tmp) {
+        errno = 0;
         f = fopen(tmp, "rb");
         *from_tmp = f != NULL;
+        gone = gone && !f && errno == ENOENT;
     }
+    *missing = !f && gone;
     return f;
 }
 
@@ -569,9 +577,14 @@ int settings_load(settings_t *s, const char *path) {
     settings_defaults(s);
     if (!path || !*path) return CORE_EINVAL;
     char tmp[CORE_PATH_MAX + 8];
-    bool from_tmp;
-    FILE *f = open_existing(path, tmp_path(path, tmp, sizeof tmp) ? tmp : NULL, &from_tmp);
-    if (!f) return CORE_ENOTFOUND;
+    bool from_tmp, missing;
+    FILE *f = open_existing(path, tmp_path(path, tmp, sizeof tmp) ? tmp : NULL, &from_tmp, &missing);
+    if (!f) {
+        // Only a missing file means "first boot": a card error must not let the caller
+        // replace the user's settings with defaults.
+        if (!missing) CORE_LOGE(TAG, "%s: exists but cannot be read now", path);
+        return missing ? CORE_ENOTFOUND : CORE_EIO;
+    }
     if (from_tmp) CORE_LOGW(TAG, "%s missing, reading %s (interrupted save)", path, tmp);
 
     char line[LINE_MAX_LEN];
@@ -631,9 +644,9 @@ static bool write_known(FILE *f, const settings_t *s) {
 
 // Copy lines with keys unknown to this firmware from the previous file.
 static bool write_unknown(FILE *out, const char *path) {
-    bool from_tmp;
-    FILE *old = open_existing(path, NULL, &from_tmp);
-    if (!old) return true;
+    bool from_tmp, missing;
+    FILE *old = open_existing(path, NULL, &from_tmp, &missing);
+    if (!old) return missing;  // unreadable: fail the save rather than drop the unknown keys
     char line[LINE_MAX_LEN], copy[LINE_MAX_LEN];
     bool bad, header = false, ok = true;
     while (ok && read_line(old, line, sizeof line, &bad)) {
@@ -647,6 +660,7 @@ static bool write_unknown(FILE *out, const char *path) {
         }
         if (ok) ok = fprintf(out, "%s = %s\n", key, value) >= 0;
     }
+    if (ferror(old)) ok = false;
     fclose(old);
     return ok;
 }

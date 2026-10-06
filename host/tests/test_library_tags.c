@@ -1077,6 +1077,50 @@ TEST(mp4_tags) {
     bb_free(&b);
 }
 
+// A box with a 64-bit size near 2^64 must not wrap its end below its start: at every level of
+// nesting that would walk backwards and re-read the boxes before it, exponentially.
+static void evil_box(bb_t *b) {
+    put_be32(b, 1);  // 64-bit size follows
+    put_s(b, "free");
+    put_be64(b, 0xFFFFFFFFFFFFFFF0ull);
+}
+
+TEST(mp4_hostile_sizes) {
+    bb_t b;
+    bb_init(&b);
+    size_t ftyp = box_begin(&b, "ftyp");
+    put_s(&b, "M4A ");
+    put_be32(&b, 0);
+    box_end(&b, ftyp);
+    size_t moov = box_begin(&b, "moov");
+    size_t udta = box_begin(&b, "udta");
+    size_t meta = box_begin(&b, "meta");
+    put_be32(&b, 0);
+    size_t ilst = box_begin(&b, "ilst");
+    ilst_text(&b, "\xA9nam", "Safe");
+    evil_box(&b);
+    ilst_text(&b, "\xA9" "ART", "After");
+    box_end(&b, ilst);
+    box_end(&b, meta);
+    box_end(&b, udta);
+    static const char *const levels[] = {"trak", "mdia", "minf", "stbl", "udta", "udta", "udta"};
+    size_t at[7];
+    for (int i = 0; i < 7; i++) at[i] = box_begin(&b, levels[i]);
+    for (int i = 6; i >= 0; i--) {
+        evil_box(&b);
+        box_end(&b, at[i]);
+    }
+    evil_box(&b);
+    box_end(&b, moov);
+    track_tags_t t;
+    uint32_t t0 = core_now_ms();
+    CHECK_EQ_INT(read_mem(&b, "evil.m4a", &t), CORE_OK);
+    CHECK(core_now_ms() - t0 < 2000);
+    CHECK_STR(t.title, "Safe");
+    CHECK_STR(t.artist, "");  // the bad box ends the list: nothing after it is trusted
+    bb_free(&b);
+}
+
 TEST(genres_and_misc) {
     char g[TAG_GENRE_MAX];
     strcpy(g, "(13)");
@@ -1254,4 +1298,4 @@ TEST(fuzz_containers) {
 
 TEST_MAIN(RUN(id3v23_full) RUN(id3v24_features) RUN(id3v24_itunes_sizes) RUN(id3v23_unsync_and_v22)
               RUN(id3_cp1251_latin1) RUN(id3v1_cp1251_and_ape) RUN(flac_tags) RUN(ogg_vorbis_opus) RUN(wav_aiff_dsf)
-              RUN(wavpack_ape_dff) RUN(mp4_tags) RUN(genres_and_misc) RUN(fuzz_containers))
+              RUN(wavpack_ape_dff) RUN(mp4_tags) RUN(mp4_hostile_sizes) RUN(genres_and_misc) RUN(fuzz_containers))

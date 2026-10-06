@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import make_release as mr  # noqa: E402
 
 KB = 1024
 MB = 1024 * KB
+APP_DESC_END = mr.APP_DESC_PROJECT + 32
 
 
 def partition_table(entries):
@@ -30,6 +32,17 @@ def partition_table(entries):
         out += mr.PART_ENTRY.pack(mr.PART_MAGIC, ptype, subtype, offset, size, label.encode(), 0)
     out += struct.pack("<H", mr.PART_MD5_MAGIC) + b"\xff" * 14 + hashlib.md5(out).digest()
     return out + b"\xff" * (3 * KB - len(out))
+
+
+def fake_app(size, version="0.1.0+lite", project="esp32_music_player"):
+    """App image bytes: image header, first segment header, esp_app_desc_t, filler."""
+    header = bytes([mr.IMAGE_MAGIC, 4, 2, 0x2F]) + b"\0" * 20
+    segment = struct.pack("<II", 0x3F400020, 256)
+    desc = struct.pack("<IIII", mr.APP_DESC_MAGIC, 0, 0, 0)
+    desc += version.encode().ljust(32, b"\0") + project.encode().ljust(32, b"\0")
+    head = header + segment + desc
+    filler = (os.urandom(61) * (size // 61 + 1))[: max(0, size - len(head))]
+    return head + filler
 
 
 LITE_TABLE = [
@@ -46,14 +59,14 @@ LITE_TABLE = [
 class FakeBuild:
     """A folder that looks like `idf.py build` output."""
 
-    def __init__(self, root, app_size=200 * KB, table=None, with_elf=True):
+    def __init__(self, root, app_size=200 * KB, table=None, with_elf=True, version="0.1.0+lite"):
         self.dir = os.path.join(root, "build-lite")
         os.makedirs(os.path.join(self.dir, "bootloader"))
         os.makedirs(os.path.join(self.dir, "partition_table"))
         self.bootloader = b"\xe9\x03\x02\x2f" + bytes(range(256)) * 100
         self.table = partition_table(table or LITE_TABLE)
         self.otadata = b"\xff" * (8 * KB)
-        self.app = (b"\xe9APP" + os.urandom(64))[:68] * (app_size // 68) + b"\x00" * (app_size % 68)
+        self.app = fake_app(app_size, version)
         self._write("bootloader/bootloader.bin", self.bootloader)
         self._write("partition_table/partition-table.bin", self.table)
         self._write("ota_data_initial.bin", self.otadata)
@@ -115,6 +128,38 @@ class VersionTest(unittest.TestCase):
         for bad in ("", "../1.0", "1 0", "v", "v-", "dev", "1/2"):
             with self.assertRaises(mr.ReleaseError, msg=bad):
                 mr.normalize_version(bad)
+
+
+class AppDescTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, data):
+        path = os.path.join(self.tmp.name, "app.bin")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_reads_version_and_project(self):
+        path = self.write(fake_app(4 * KB, "0.2.0-dev+abc1234.lite"))
+        self.assertEqual(mr.read_app_desc(path), ("0.2.0-dev+abc1234.lite", "esp32_music_player"))
+
+    def test_image_version_follows_firmware_cmake(self):
+        self.assertEqual(mr.image_version("0.2.0", "lite"), "0.2.0+lite")
+        self.assertEqual(mr.image_version("0.2.0-rc.1", "pro"), "0.2.0-rc.1+pro")
+        self.assertEqual(mr.image_version("0.2.0-dev+abc1234", "lite"), "0.2.0-dev+abc1234.lite")
+
+    def test_rejects_non_images(self):
+        for data in (b"", b"\xe9" * 50, b"\x00" * 200, fake_app(200)[:APP_DESC_END - 1]):
+            with self.assertRaises(mr.ReleaseError):
+                mr.read_app_desc(self.write(data))
+        bad_magic = bytearray(fake_app(200))
+        bad_magic[mr.APP_DESC_OFFSET] ^= 0xFF
+        with self.assertRaises(mr.ReleaseError):
+            mr.read_app_desc(self.write(bytes(bad_magic)))
 
 
 class MergeTest(unittest.TestCase):
@@ -187,6 +232,32 @@ class PackageTest(unittest.TestCase):
                          [{"path": "firmware/esp32-music-player-0.1.0-lite-full.bin", "offset": 0}])
         self.assertIn("Lite", man["name"])
 
+    def test_version_must_match_the_image(self):
+        fb = FakeBuild(self.root)  # built without -DPLAYER_VERSION: 0.1.0+lite
+        with self.assertRaises(mr.ReleaseError) as ctx:
+            mr.package("lite", fb.dir, "v0.2.0", self.dist, merger="python", log=quiet)
+        self.assertIn("'0.1.0+lite'", str(ctx.exception))
+        self.assertIn("-DPLAYER_VERSION=0.2.0", str(ctx.exception))
+        self.assertFalse(os.path.exists(self.dist))
+        rc = mr.main(["package", "--board", "lite", "--build-dir", fb.dir, "--version", "0.2.0",
+                      "--out", self.dist, "--merger", "python"])
+        self.assertEqual(rc, 1)
+
+    def test_version_check_can_be_skipped(self):
+        fb = FakeBuild(self.root)
+        messages = []
+        mr.package("lite", fb.dir, "0.2.0", self.dist, merger="python", check_version=False,
+                   log=messages.append)
+        self.assertTrue(any(m.startswith("warning:") for m in messages))
+        self.assertTrue(os.path.isfile(os.path.join(self.dist, "esp32-music-player-0.2.0-lite-app.bin")))
+
+    def test_dev_version_with_build_metadata(self):
+        fb = FakeBuild(self.root, version="0.2.0-dev+abc1234.lite")
+        out = mr.package("lite", fb.dir, "0.2.0-dev+abc1234", self.dist, merger="python", log=quiet)
+        self.assertTrue(out["app"].endswith("esp32-music-player-0.2.0-dev+abc1234-lite-app.bin"))
+        with self.assertRaises(mr.ReleaseError):  # same image, packaged as the other board
+            mr.package("pro", fb.dir, "0.2.0-dev+abc1234", self.dist, merger="python", log=quiet)
+
     def test_app_too_big_for_slot(self):
         table = [e if not e[0].startswith("ota_") else (e[0], e[1], e[2], e[3], 128 * KB) for e in LITE_TABLE]
         fb = FakeBuild(self.root, app_size=129 * KB, table=table)
@@ -217,6 +288,8 @@ class PackageTest(unittest.TestCase):
     def test_site_and_checksums(self):
         fb = FakeBuild(self.root)
         mr.package("lite", fb.dir, "0.1.0", self.dist, merger="python", log=quiet)
+        with open(os.path.join(self.dist, "esp32-music-player-0.1.0-licenses.txt"), "w") as f:
+            f.write("notices")
         site_src = os.path.join(self.root, "web-flasher")
         os.makedirs(site_src)
         with open(os.path.join(site_src, "index.html"), "w") as f:
@@ -232,8 +305,11 @@ class PackageTest(unittest.TestCase):
         part = man["builds"][0]["parts"][0]["path"]
         self.assertTrue(os.path.isfile(os.path.join(site, part)))
         self.assertTrue(os.path.isfile(os.path.join(site, "index.html")))
+        with open(os.path.join(site, "licenses.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "notices")
         with zipfile.ZipFile(zip_path) as z:
             self.assertIn("site/index.html", z.namelist())
+            self.assertIn("site/licenses.txt", z.namelist())
             self.assertIn("site/" + part, z.namelist())
 
         sums = mr.write_checksums(self.dist, log=quiet)
@@ -258,18 +334,73 @@ class PackageTest(unittest.TestCase):
         os.makedirs(site_src)
         with open(os.path.join(site_src, "index.html"), "w") as f:
             f.write("<!doctype html>")
+        idf = fake_idf(self.root)
         rc = mr.main(["all", "--version", "0.1.0", "--build", f"lite={fb.dir}", "--out", self.dist,
-                      "--merger", "python", "--site-src", site_src])
+                      "--merger", "python", "--site-src", site_src, "--idf-path", idf])
         self.assertEqual(rc, 0)
         names = set(os.listdir(self.dist))
         self.assertIn("esp32-music-player-0.1.0-web-flasher.zip", names)
+        self.assertIn("esp32-music-player-0.1.0-licenses.txt", names)
         self.assertIn("SHA256SUMS.txt", names)
         self.assertNotIn("esp32-music-player-0.1.0-web-flasher", names)
+        with open(os.path.join(self.dist, "SHA256SUMS.txt"), encoding="utf-8") as f:
+            self.assertIn("esp32-music-player-0.1.0-licenses.txt", f.read())
+        with zipfile.ZipFile(os.path.join(self.dist, "esp32-music-player-0.1.0-web-flasher.zip")) as z:
+            self.assertIn("esp32-music-player-0.1.0-web-flasher/licenses.txt", z.namelist())
 
     def test_main_reports_errors(self):
         rc = mr.main(["package", "--board", "lite", "--build-dir", os.path.join(self.root, "none"),
                       "--version", "0.1.0", "--out", self.dist, "--merger", "python"])
         self.assertEqual(rc, 1)
+
+
+def fake_idf(root):
+    """An ESP-IDF tree with only the notice files write_licenses() reads (CRLF line ends)."""
+    idf = os.path.join(root, "esp-idf")
+    for _title, rel in mr.IDF_NOTICE_FILES:
+        path = os.path.join(idf, "components", *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write(f"notice of {rel}\n")
+    return idf
+
+
+class LicensesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_file_has_notice_licenses_and_idf_notices(self):
+        idf = fake_idf(self.root)
+        out = mr.write_licenses("v0.3.0", os.path.join(self.root, "dist"), idf, log=quiet)
+        self.assertEqual(os.path.basename(out), "esp32-music-player-0.3.0-licenses.txt")
+        with open(out, encoding="utf-8", newline="") as f:
+            text = f.read()
+        self.assertNotIn("\r", text)
+        titles = [line[5:-5] for line in text.splitlines() if line.startswith("==== ")]
+        expected = ["NOTICE"] + [t for t, _ in mr.FIRMWARE_LICENSES] + [t for t, _ in mr.IDF_NOTICE_FILES]
+        self.assertEqual(titles, expected)
+        with open(os.path.join(mr.REPO_ROOT, "NOTICE"), encoding="utf-8") as f:
+            self.assertIn(f.read().replace("\r\n", "\n").strip(), text)
+        self.assertIn("notice of esp_libc/COPYING.picolibc", text)
+
+    def test_missing_idf_file_is_an_error(self):
+        with self.assertRaises(mr.ReleaseError):
+            mr.write_licenses("0.1.0", os.path.join(self.root, "dist"), os.path.join(self.root, "none"), log=quiet)
+        rc = mr.main(["licenses", "--version", "0.1.0", "--idf-path", "", "--out", self.root])
+        self.assertEqual(rc, 1)
+
+    def test_same_licenses_as_the_device_bundle(self):
+        """The release file and the on-device viewer carry the same license texts."""
+        cmake = os.path.join(mr.REPO_ROOT, "firmware", "components", "app", "CMakeLists.txt")
+        with open(cmake, encoding="utf-8") as f:
+            on_device = set(re.findall(r"/LICENSES/([A-Za-z0-9.-]+[.]txt)", f.read()))
+        self.assertEqual(on_device, {name for _t, name in mr.FIRMWARE_LICENSES})
+        for _title, name in mr.FIRMWARE_LICENSES:
+            self.assertTrue(os.path.isfile(os.path.join(mr.REPO_ROOT, "LICENSES", name)), name)
 
 
 @unittest.skipUnless(os.environ.get("MAKE_RELEASE_BUILD_DIR"), "MAKE_RELEASE_BUILD_DIR not set")

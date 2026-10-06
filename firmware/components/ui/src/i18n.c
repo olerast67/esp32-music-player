@@ -272,10 +272,15 @@ static const tr_pair_t s_str[TR_COUNT] = {
     [TR_WIFI_CONNECTED] = {"Подключено к сети", "Connected to network"},
     [TR_WIFI_STATUS] = {"Состояние", "Status"},
     // system screens
-    [TR_NO_CARD_HINT] = {"Вставьте microSD с музыкой. Подойдут FAT32 и exFAT.",
-                         "Insert a microSD card with music. FAT32 and exFAT work."},
-    [TR_CARD_ERROR_HINT] = {"Проверьте карту на компьютере или отформатируйте её в FAT32.",
-                            "Check the card on a computer or format it to FAT32."},
+    // FatFs is built without exFAT (FF_FS_EXFAT 0 in ESP-IDF): keep these in line with it.
+    [TR_NO_CARD_HINT] = {"Вставьте microSD с музыкой в FAT32. Карты от 64 ГБ продаются в exFAT: "
+                         "их нужно отформатировать.",
+                         "Insert a microSD card with music in FAT32. Cards of 64 GB and more come as exFAT "
+                         "and need formatting."},
+    [TR_CARD_ERROR_HINT] = {"Нужна FAT32, а карта в exFAT или повреждена. Сохраните музыку на компьютере "
+                            "и отформатируйте карту.",
+                            "The card must be FAT32; this one is exFAT or damaged. Save the music on a computer "
+                            "and format the card to FAT32."},
     [TR_BATTERY_LOW_HINT] = {"Подключите зарядку. Плеер сохранит позицию и выключится.",
                              "Connect the charger. The player saves the position and turns off."},
     [TR_EFUSE_TITLE] = {"Первое включение", "First start"},
@@ -290,6 +295,10 @@ static const tr_pair_t s_str[TR_COUNT] = {
     [TR_ALREADY_IN_FMT] = {"Уже есть в «%s»", "Already in “%s”"},
     [TR_PLAYLIST_TRUNCATED_FMT] = {"Сохранены первые %u треков", "Saved the first %u tracks"},
     [TR_ON_CARD] = {"на карте", "on the card"},
+    // empty and partial lists
+    [TR_AUDIOBOOKS_EMPTY_HINT] = {"Положите книги в папку «Аудиокниги» или укажите им жанр Audiobook.",
+                                  "Put books in an “Audiobooks” folder or give them the genre Audiobook."},
+    [TR_FOLDER_TRUNCATED] = {"Показаны не все файлы", "Not all files are shown"},
 };
 
 static ui_lang_t s_lang = LANG_RU;

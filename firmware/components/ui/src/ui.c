@@ -6,12 +6,16 @@
 #include "ui_priv.h"
 
 #define TAG "ui"
-#define UI_STACK_MAX 16
 #define SPLASH_MS 900u
+#define STORAGE_WAIT_MS 10000u    // the splash waits this long for the first card report at most
 #define BATTERY_POLL_MS 5000u
 #define LOW_BATTERY_SHUTDOWN_PCT 2u
+#define LOW_BATTERY_HYST_PCT 2u   // the low-battery screen goes away above SHUTDOWN + HYST
 #define LOW_BATTERY_WARN_PCT 10u
 #define BOOK_SAVE_MS 30000u
+#define BOOK_END_MS 5000u         // a chapter left this close to its end counts as finished
+#define HOLD_PEEK_MS 1500u        // a key blocked by HOLD lights a dark screen this long
+#define HOLD_PEEK_REST_MS 10000u  // and not again within this time (keys pressed in a bag)
 
 typedef struct {
     const ui_model_t *model;
@@ -21,12 +25,18 @@ typedef struct {
     int depth;
     player_status_t status;
     battery_status_t battery;
-    uint32_t now, last_input, last_progress, last_battery, splash_until;
+    uint32_t now, last_input, last_progress, last_battery, splash_until, storage_deadline;
+    uint32_t peek_until, peek_rest_until;  // screen lit by a key that HOLD blocked
     bool screen_on, hold, scanning, inited, warned_low, splash_pending, ticked;
+    bool storage_pending;                  // boot: the first card report has not come yet
     uint32_t scan_seen, scan_total;
+    uint32_t lib_gen;
     struct {
         char path[CORE_PATH_MAX];  // track the book state below refers to
         bool active;               // that track is an audiobook chapter
+        lib_id_t album;            // its album (the book)
+        uint32_t gen;              // library generation of that id
+        uint32_t pos_ms, dur_ms;   // last position and duration seen while it played
         uint32_t saved_at;
     } book;
 } ui_ctx_t;
@@ -44,6 +54,7 @@ uint32_t ui_now(void) { return U.now; }
 bool ui_hold_active(void) { return U.hold; }
 const battery_status_t *ui_battery(void) { return &U.battery; }
 bool ui_scanning(void) { return U.scanning; }
+uint32_t ui_library_gen(void) { return U.lib_gen; }
 
 void ui_scan_progress(uint32_t *seen, uint32_t *total) {
     if (seen) *seen = U.scan_seen;
@@ -63,6 +74,11 @@ void ui_status_refresh(void) {
         player_get_status(p, &U.status);
     else
         memset(&U.status, 0, sizeof U.status);
+    // Where the audiobook chapter got to: needed after the player has moved on.
+    if (U.book.active && U.status.path[0] && strcmp(U.status.path, U.book.path) == 0) {
+        U.book.pos_ms = U.status.position_ms;
+        U.book.dur_ms = U.status.duration_ms;
+    }
 }
 
 const player_status_t *ui_status(void) { return &U.status; }
@@ -134,9 +150,37 @@ static void build_visible(void) {
     overlay_letter_hide();  // the letter belongs to the list that was on screen
 }
 
+// Remove the entry at index i (not the home screen), keeping the ones above it.
+static void remove_at(int i) {
+    ui_screen_t *s = &U.stack[i];
+    unbuild_screen(s);
+    if (s->ops->close) s->ops->close(s);
+    core_free(s->st);
+    memmove(&U.stack[i], &U.stack[i + 1], (size_t)(U.depth - i - 1) * sizeof(ui_screen_t));
+    U.depth--;
+    memset(&U.stack[U.depth], 0, sizeof(ui_screen_t));
+}
+
+// A system screen must appear even in a full stack: drop the oldest ordinary screen.
+static bool evict_oldest(void) {
+    for (int i = 1; i < U.depth; i++) {
+        if (U.stack[i].ops->flags & UI_SCR_SYSTEM) continue;
+        CORE_LOGW(TAG, "screen stack full, %s dropped", U.stack[i].ops->name);
+        remove_at(i);
+        return true;
+    }
+    return false;
+}
+
 bool ui_push(const ui_screen_ops_t *ops, const void *arg) {
     if (!ops) return false;
-    if (U.depth >= UI_STACK_MAX) {
+    // System screens and the dialogs opened over them (format, power menu) may use the
+    // reserve; everything else stops short of it.
+    bool system = (ops->flags & UI_SCR_SYSTEM) != 0;
+    bool over_system = U.depth > 0 && (U.stack[top_opaque_index()].ops->flags & UI_SCR_SYSTEM);
+    int limit = (system || over_system) ? UI_STACK_MAX : UI_STACK_MAX - UI_STACK_RESERVE;
+    if (system && U.depth >= limit) evict_oldest();
+    if (U.depth >= limit) {
         CORE_LOGW(TAG, "screen stack full, %s not opened", ops->name);
         return false;
     }
@@ -190,18 +234,17 @@ void ui_remove_if(ui_screen_pred_t pred, const void *user) {
         if (!pred(&U.stack[i], user)) continue;
         // Unbuild everything from here to the top, remove the entry, keep the rest.
         for (int j = U.depth - 1; j >= i; j--) unbuild_screen(&U.stack[j]);
-        ui_screen_t *s = &U.stack[i];
-        if (s->ops->close) s->ops->close(s);
-        core_free(s->st);
-        memmove(&U.stack[i], &U.stack[i + 1], (size_t)(U.depth - i - 1) * sizeof(ui_screen_t));
-        U.depth--;
-        memset(&U.stack[U.depth], 0, sizeof(ui_screen_t));
+        remove_at(i);
         changed = true;
     }
     if (changed) {
         for (int i = 0; i < U.depth; i++) unbuild_screen(&U.stack[i]);
         build_visible();
     }
+}
+
+void ui_each(void (*fn)(ui_screen_t *s, void *user), void *user) {
+    for (int i = 0; i < U.depth; i++) fn(&U.stack[i], user);
 }
 
 bool ui_any(ui_screen_pred_t pred, const void *user) {
@@ -268,6 +311,27 @@ void ui_play_items(const queue_item_t *items, uint32_t n, uint32_t start, bool s
     ui_open_now_playing();
 }
 
+uint32_t ui_window_start(uint32_t total, uint32_t center, uint32_t max) {
+    if (max == 0 || total <= max) return 0;
+    if (center >= total) center = total - 1;
+    uint32_t first = center > max / 2 ? center - max / 2 : 0;
+    return first < total - max ? first : total - max;
+}
+
+void ui_sample_ids(lib_id_t *ids, uint32_t total, uint32_t want, uint32_t seed) {
+    if (!ids || want >= total) return;
+    uint32_t x = seed ? seed : 0x9E3779B9u;
+    for (uint32_t i = 0; i < want; i++) {
+        x ^= x << 13;  // xorshift32
+        x ^= x >> 17;
+        x ^= x << 5;
+        uint32_t j = i + x % (total - i);
+        lib_id_t t = ids[i];
+        ids[i] = ids[j];
+        ids[j] = t;
+    }
+}
+
 void ui_shuffle_all(void) {
     library_t *lib = ui_library();
     uint32_t total = lib ? library_view_count(lib, LIB_VIEW_TRACKS, LIB_ID_NONE) : 0;
@@ -275,13 +339,23 @@ void ui_shuffle_all(void) {
         ui_toast(tr(lib ? TR_LIBRARY_EMPTY_HINT : TR_NO_LIBRARY));
         return;
     }
-    uint32_t n = total < PLAYER_QUEUE_MAX ? total : PLAYER_QUEUE_MAX;
-    lib_id_t *ids = core_malloc(n * sizeof(lib_id_t));
+    // The whole library (4 bytes per track in PSRAM), so a library longer than the queue
+    // is sampled over all its tracks rather than its first titles A-Z.
+    uint32_t cap = total;
+    lib_id_t *ids = core_malloc(cap * sizeof(lib_id_t));
+    if (!ids && total > PLAYER_QUEUE_MAX) {
+        cap = PLAYER_QUEUE_MAX;
+        ids = core_malloc(cap * sizeof(lib_id_t));
+    }
     if (!ids) return;
-    n = library_view_track_ids(lib, LIB_VIEW_TRACKS, LIB_ID_NONE, ids, n);
-    if (n > PLAYER_QUEUE_MAX) n = PLAYER_QUEUE_MAX;
-    uint32_t start = n ? (ui_hash(U.status.path) ^ U.now * 2654435761u) % n : 0;
-    ui_play_ids(ids, n, start, true);
+    uint32_t n = library_view_track_ids(lib, LIB_VIEW_TRACKS, LIB_ID_NONE, ids, cap);
+    if (n > cap) n = cap;
+    uint32_t seed = ui_hash(U.status.path) ^ U.now * 2654435761u;
+    if (n > PLAYER_QUEUE_MAX) {
+        ui_sample_ids(ids, n, PLAYER_QUEUE_MAX, seed);
+        n = PLAYER_QUEUE_MAX;
+    }
+    ui_play_ids(ids, n, n ? seed % n : 0, true);
     core_free(ids);
 }
 
@@ -334,22 +408,49 @@ static void set_backlight(uint8_t pct) {
 
 bool ui_screen_is_on(void) { return U.screen_on; }
 
-void ui_screen_wake(void) {
-    U.last_input = U.now;
+static void screen_light(void) {
     if (U.screen_on) return;
     U.screen_on = true;
     settings_t *s = ui_settings();
     ui_status_refresh();
     status_update(true);
-    ui_refresh_visible();
+    ui_refresh_visible();  // screens skipped their updates while dark
     set_backlight(s ? (s->brightness ? s->brightness : 1) : 50);
+}
+
+void ui_screen_wake(void) {
+    U.last_input = U.now;
+    U.peek_until = 0;
+    screen_light();
 }
 
 static void screen_off(void) {
     if (!U.screen_on) return;
     U.screen_on = false;
+    U.peek_until = 0;
     overlay_hide_all();
     set_backlight(0);
+}
+
+static void end_splash(void) {
+    U.splash_until = 0;
+    U.splash_pending = false;
+    ui_system_hide(UI_SYS_SPLASH);
+}
+
+// A key blocked by HOLD is not user activity: it neither holds the screen on nor (through
+// ui_input's result) the auto power-off. On a dark screen it shows the lock sign briefly,
+// at most once per HOLD_PEEK_REST_MS, so the player does not look dead in the hand.
+static void hold_blocked(void) {
+    if (!U.screen_on) {
+        if (U.peek_rest_until && (int32_t)(U.now - U.peek_rest_until) < 0) return;
+        screen_light();
+        U.peek_until = U.now + HOLD_PEEK_MS;
+        if (!U.peek_until) U.peek_until = 1;
+        U.peek_rest_until = U.peek_until + HOLD_PEEK_REST_MS;
+        if (!U.peek_rest_until) U.peek_rest_until = 1;
+    }
+    overlay_hold(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -408,48 +509,57 @@ static bool global_input(const ui_input_t *in) {
 
 bool ui_input(const ui_input_t *in) {
     if (!U.inited || !in) return false;
-    U.last_input = U.now;
-    if (U.splash_until || U.splash_pending) {
-        ui_system_hide(UI_SYS_SPLASH);
-        U.splash_until = 0;
-        U.splash_pending = false;
-    }
     const settings_t *set = ui_settings();
-    if (in->type == UI_IN_HOLD_ON || in->type == UI_IN_HOLD_OFF) {
+    bool hold_key = in->type == UI_IN_HOLD_ON || in->type == UI_IN_HOLD_OFF;
+    bool vol = in->type == UI_IN_VOL_UP || in->type == UI_IN_VOL_DOWN;
+    if (U.hold && !hold_key && !(vol && set && set->hold_allows_volume)) {
+        hold_blocked();
+        return false;
+    }
+    U.last_input = U.now;
+    U.peek_until = 0;  // a real key: the normal screen timeout runs from now
+    if (U.splash_until || U.splash_pending) end_splash();
+    if (hold_key) {
         U.hold = (in->type == UI_IN_HOLD_ON);
         if (U.screen_on) overlay_hold(U.hold);
         status_update(false);
         return true;
     }
-    bool vol = in->type == UI_IN_VOL_UP || in->type == UI_IN_VOL_DOWN;
-    if (U.hold && !(vol && set && set->hold_allows_volume)) {
-        if (U.screen_on) overlay_hold(true);
-        return true;
-    }
     if (!U.screen_on) {
         // Media keys work with the screen off; any other key only wakes it.
-        if (is_media_key(in->type)) return global_input(in);
-        ui_screen_wake();
+        if (is_media_key(in->type))
+            global_input(in);
+        else
+            ui_screen_wake();
         return true;
     }
     if (in->type == UI_IN_WAKE) return true;
     ui_screen_t *t = ui_top();
-    if (t && t->ops->input && t->ops->input(t, in)) return true;
-    return global_input(in);
+    if (!t || !t->ops->input || !t->ops->input(t, in)) global_input(in);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
 // Audiobooks: remember where the listener is, so "Continue" finds the chapter
-// and the position. A finished or skipped chapter is cleared, the current one is
-// saved on pause, on chapter change and every 30 s while playing.
+// and the position. The current chapter is saved on pause, on chapter change and
+// every 30 s while playing. When the player leaves it, a chapter that ended or was
+// skipped inside the same book is cleared; leaving the book for other music (or
+// another book) keeps its position.
 // ---------------------------------------------------------------------------
-static bool is_book_track(const player_status_t *st) {
+static bool book_track(const player_status_t *st, lib_id_t *album) {
+    *album = LIB_ID_NONE;
     library_t *lib = ui_library();
     if (!lib || st->track_id == LIB_ID_NONE) return false;
     lib_track_t *t = core_malloc(sizeof *t);
     bool book = t && library_get_track(lib, st->track_id, t) == CORE_OK && t->tags.is_audiobook_hint;
+    if (book) *album = t->album_id;
     core_free(t);
     return book;
+}
+
+static bool same_dir(const char *a, const char *b) {
+    const char *sa = strrchr(a, '/'), *sb = strrchr(b, '/');
+    return sa && sb && sa - a == sb - b && strncmp(a, b, (size_t)(sa - a)) == 0;
 }
 
 static void book_update(bool state_changed) {
@@ -457,13 +567,27 @@ static void book_update(bool state_changed) {
     const player_status_t *st = &U.status;
     if (!lib) return;
     if (strcmp(st->path, U.book.path) != 0) {
-        if (U.book.active && U.book.path[0]) library_save_position(lib, U.book.path, 0);
+        lib_id_t album = LIB_ID_NONE;
+        bool book = st->queue_length > 0 && st->path[0] && book_track(st, &album);
+        if (U.book.active && U.book.path[0]) {
+            bool finished = U.book.dur_ms && U.book.pos_ms + BOOK_END_MS >= U.book.dur_ms;
+            bool same_book = book && ((album != LIB_ID_NONE && album == U.book.album &&
+                                       U.book.gen == ui_library_gen()) ||
+                                      same_dir(st->path, U.book.path));
+            // 0 deletes the entry; 1 ms still marks the chapter as started.
+            uint32_t keep = U.book.pos_ms ? U.book.pos_ms : 1u;
+            library_save_position(lib, U.book.path, (finished || same_book) ? 0u : keep);
+        }
         core_strlcpy(U.book.path, st->path, sizeof U.book.path);
-        U.book.active = st->queue_length > 0 && st->path[0] && is_book_track(st);
+        U.book.active = book;
+        U.book.album = album;
+        U.book.gen = ui_library_gen();
+        U.book.pos_ms = st->position_ms;
+        U.book.dur_ms = st->duration_ms;
         state_changed = true;
     }
-    if (!U.book.active || !state_changed) return;
-    // 1 ms marks "started" so the chapter is found even before the first save.
+    // A stopped player (end of the queue, rewound to its first item) has not started anything.
+    if (!U.book.active || !state_changed || st->state == PLAYER_STOPPED) return;
     library_save_position(lib, st->path, st->position_ms ? st->position_ms : 1u);
     U.book.saved_at = U.now;
 }
@@ -474,14 +598,20 @@ static void book_update(bool state_changed) {
 static void handle_battery(void) {
     const battery_status_t *b = &U.battery;
     if (!b->present) return;
-    if (b->charging) {
+    // External power stops the shutdown (the platform's rule: charging or USB power; on Pro
+    // "charging" comes from an averaged gauge rate and lags behind the cable).
+    if (b->charging || b->usb_power) {
         U.warned_low = false;
         if (ui_system_visible(UI_SYS_LOW_BATTERY)) ui_system_hide(UI_SYS_LOW_BATTERY);
         return;
     }
     if (b->percent <= LOW_BATTERY_SHUTDOWN_PCT) {
         if (!ui_system_visible(UI_SYS_LOW_BATTERY)) ui_system_show(UI_SYS_LOW_BATTERY);
-    } else if (b->percent <= LOW_BATTERY_WARN_PCT && !U.warned_low) {
+        return;
+    }
+    if (b->percent > LOW_BATTERY_SHUTDOWN_PCT + LOW_BATTERY_HYST_PCT && ui_system_visible(UI_SYS_LOW_BATTERY))
+        ui_system_hide(UI_SYS_LOW_BATTERY);
+    if (b->percent <= LOW_BATTERY_WARN_PCT && !U.warned_low) {
         U.warned_low = true;
         ui_toast(tr(TR_BATTERY_LOW_TOAST));
     }
@@ -526,6 +656,9 @@ void ui_on_event(const core_event_t *ev) {
             snprintf(buf, sizeof buf, "%s: %s", tr(TR_SCAN_DONE), n);
             ui_toast(buf);
         }
+        // New snapshot: ids changed. Library screens re-find their parents first.
+        U.lib_gen++;
+        ui_library_revalidate();
         break;
     }
     case EV_BATTERY:
@@ -533,28 +666,50 @@ void ui_on_event(const core_event_t *ev) {
         U.battery.percent = (uint8_t)CORE_CLAMP(ev->a, 0, 100);
         U.battery.charging = ev->b != 0;
         U.battery.volts = ev->f;
+        if (U.model->battery) {  // USB power is not in the event: take it from the full status
+            battery_status_t b;
+            memset(&b, 0, sizeof b);
+            U.model->battery(&b);
+            U.battery.usb_power = b.usb_power;
+        }
         handle_battery();
         break;
     case EV_STORAGE:
+        U.storage_pending = false;  // the first mount attempt is over
+        U.storage_deadline = 0;
+        // Another session (maybe another card): library screens find their parents first,
+        // before hiding the system screens builds them again.
+        U.lib_gen++;
+        ui_library_revalidate();
         if (ev->a) {
             ui_system_hide(UI_SYS_NO_CARD);
             ui_system_hide(UI_SYS_CARD_ERROR);
         } else {
+            end_splash();
             ui_system_show(ev->b ? UI_SYS_CARD_ERROR : UI_SYS_NO_CARD);
         }
         break;
-    case EV_HEADPHONES:
-        if (!ev->a) ui_toast(tr(TR_HEADPHONES_OUT));
+    case EV_HEADPHONES: {
+        // The platform pauses only wired playback that was running (U.status is still the
+        // state before its pause command); anything else would make the toast a lie.
+        const settings_t *s = ui_settings();
+        if (!ev->a && U.status.state == PLAYER_PLAYING && (!s || s->mode == OUTPUT_MODE_WIRED))
+            ui_toast(tr(TR_HEADPHONES_OUT));
         break;
+    }
     case EV_HOLD:
         U.hold = ev->a != 0;
         if (U.screen_on) overlay_hold(U.hold);
         break;
     case EV_USB:
-        if (ev->a)
+        if (ev->a) {
+            U.storage_pending = false;  // the card is known: it is with the computer
+            U.storage_deadline = 0;
+            end_splash();
             ui_system_show(UI_SYS_USB);
-        else
+        } else {
             ui_system_hide(UI_SYS_USB);
+        }
         break;
     case EV_TOAST:
         ui_toast(ev->text);
@@ -585,10 +740,25 @@ void ui_tick(uint32_t now_ms) {
         U.splash_until = now_ms + SPLASH_MS;
         if (U.splash_until == 0) U.splash_until = 1;
     }
-    if (U.splash_until && (int32_t)(now_ms - U.splash_until) >= 0) {
-        U.splash_until = 0;
-        ui_system_hide(UI_SYS_SPLASH);
+    if (U.storage_pending) {
+        if (!U.storage_deadline) {
+            U.storage_deadline = now_ms + STORAGE_WAIT_MS;
+            if (!U.storage_deadline) U.storage_deadline = 1;
+        } else if ((int32_t)(now_ms - U.storage_deadline) >= 0) {
+            // No card report in time: trust the storage state as it is now.
+            U.storage_pending = false;
+            U.storage_deadline = 0;
+            storage_status_t st;
+            memset(&st, 0, sizeof st);
+            if (U.model->storage) U.model->storage(&st);
+            if (!st.mounted && !ui_system_visible(UI_SYS_USB)) {
+                end_splash();
+                ui_system_show(UI_SYS_NO_CARD);
+            }
+        }
     }
+    // The splash stays at least SPLASH_MS and until the card is known.
+    if (U.splash_until && (int32_t)(now_ms - U.splash_until) >= 0 && !U.storage_pending) end_splash();
     if (now_ms - U.last_battery >= BATTERY_POLL_MS) {
         U.last_battery = now_ms;
         if (U.model->battery) {
@@ -603,6 +773,7 @@ void ui_tick(uint32_t now_ms) {
         ui_status_refresh();
         book_update(true);
     }
+    if (U.peek_until && (int32_t)(now_ms - U.peek_until) >= 0) screen_off();  // HOLD peek is over
     if (now_ms - U.last_progress >= UI_PROGRESS_PERIOD_MS) {
         U.last_progress = now_ms;
         if (U.screen_on) {
@@ -616,7 +787,7 @@ void ui_tick(uint32_t now_ms) {
     }
     overlay_tick(now_ms);
     const settings_t *set = ui_settings();
-    if (U.screen_on && set && set->screen_timeout_s > 0 && !U.splash_until && !U.splash_pending &&
+    if (U.screen_on && !U.peek_until && set && set->screen_timeout_s > 0 && !U.splash_until && !U.splash_pending &&
         now_ms - U.last_input >= (uint32_t)set->screen_timeout_s * 1000u) {
         screen_off();
     }
@@ -648,6 +819,24 @@ void ui_apply_settings(void) {
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+// Boot screens over the home screen. The service task mounts the card after the UI
+// started, so "not mounted" here only means "not yet": the splash waits for the first
+// EV_STORAGE (at most STORAGE_WAIT_MS) and a missing card is reported after that, in the
+// language of the settings that come with the card.
+static void boot_screens(void) {
+    U.storage_pending = false;
+    U.storage_deadline = 0;
+    if (U.model->storage) {
+        storage_status_t st;
+        memset(&st, 0, sizeof st);
+        U.model->storage(&st);
+        U.storage_pending = !st.mounted;
+    }
+    ui_system_show(UI_SYS_SPLASH);
+    U.splash_pending = true;
+    U.splash_until = 0;
+}
+
 void ui_init(lv_display_t *disp, const ui_model_t *model) {
     memset(&U, 0, sizeof U);
     U.model = model;
@@ -673,14 +862,7 @@ void ui_init(lv_display_t *disp, const ui_model_t *model) {
     ui_status_refresh();
 
     ui_push(&scr_menu_ops, &ui_page_home);
-    if (model->storage) {
-        storage_status_t st;
-        memset(&st, 0, sizeof st);
-        model->storage(&st);
-        if (!st.mounted) ui_system_show(UI_SYS_NO_CARD);
-    }
-    ui_system_show(UI_SYS_SPLASH);
-    U.splash_pending = true;
+    boot_screens();
     status_update(true);
     const settings_t *s = ui_settings();
     set_backlight(s ? (s->brightness ? s->brightness : 1) : 50);
@@ -701,6 +883,13 @@ typedef struct {
 
 bool ui_debug_open(const char *name) {
     if (!U.inited || !name) return false;
+    if (strcmp(name, "boot") == 0) {
+        // The start-up sequence again: home, splash, waiting for the card report.
+        while (U.depth > 1) destroy_top();
+        build_visible();
+        boot_screens();
+        return true;
+    }
     static const debug_screen_t map[] = {
         {"home", NULL, NULL, NULL, -1, -1, TR_APP_NAME},
         {"now_playing", &scr_now_ops, NULL, NULL, -1, -1, TR_APP_NAME},
@@ -736,11 +925,7 @@ bool ui_debug_open(const char *name) {
         const debug_screen_t *d = &map[i];
         if (strcmp(d->name, name) != 0) continue;
         U.last_input = U.now;
-        if (U.splash_until || U.splash_pending) {
-            U.splash_until = 0;
-            U.splash_pending = false;
-            ui_system_hide(UI_SYS_SPLASH);
-        }
+        if (U.splash_until || U.splash_pending) end_splash();
         if (d->sys >= 0) {
             ui_system_show((ui_sys_kind_t)d->sys);
             return true;

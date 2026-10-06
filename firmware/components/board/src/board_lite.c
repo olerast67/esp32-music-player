@@ -6,12 +6,16 @@
 //   microSD (SPI module)     SCK 14, MOSI 13, MISO 19, CS 15
 //   PCM5102A (GY-PCM5102)    BCK 26, LRCK 25, DIN 33, XSMT 4; SCK/FMT/FLT/DEMP -> GND
 //   TPA6132 amp module       input from PCM5102A L/R, powered from 3V3
-//   EC11 encoder module      CLK 34, DT 35 (module pull-ups), SW 12 (internal pull-up)
+//   EC11 encoder module      CLK 34, DT 35 (module pull-ups), SW -> PCF8574 P7
 //   I2C (SDA 21, SCL 22)     MAX17048 fuel gauge 0x36, PCF8574 button expander 0x20
-//   PCF8574 P0..P6           BACK, PLAY, PREV, NEXT, VOL+, VOL-, HOLD (buttons to GND)
+//   PCF8574 P0..P7           BACK, PLAY, PREV, NEXT, VOL+, VOL-, HOLD, SELECT (to GND)
+//   PCF8574 INT              GPIO39, external 10k pull-up to 3V3 (open drain, low on a
+//                            change); also the deep-sleep wake (ext0, low)
 //   BOOT button (GPIO0)      also works as BACK
 //   Battery ADC (optional)   GPIO36 via 100k/100k divider when there is no MAX17048
-//   Headphone detect (opt.)  GPIO39, external 10k pull-up, jack switch to GND
+//   GPIO12                   unused: MTDI strapping pin (flash voltage), a pull-up on it
+//                            stops the WROVER-E from booting. Nothing may pull it high.
+//   Headphone detect         none (GPIO39 is the expander INT)
 #include "sdkconfig.h"
 
 #if CONFIG_PLAYER_BOARD_LITE
@@ -78,7 +82,7 @@ static const board_config_t s_board = {
             .max_sample_rate = 192000,
         },
     .i2c = {.sda = 21, .scl = 22, .freq_hz = 400000},
-    .expander = {.type = BOARD_EXPANDER_PCF8574, .addr = 0x20, .int_gpio = -1},
+    .expander = {.type = BOARD_EXPANDER_PCF8574, .addr = 0x20, .int_gpio = 39},
     .encoder = {.a = 34, .b = 35, .steps_per_detent = 4, .reverse = false},
     .buttons =
         {
@@ -89,7 +93,7 @@ static const board_config_t s_board = {
             [BTN_VOL_UP] = EXP_BTN(4),
             [BTN_VOL_DOWN] = EXP_BTN(5),
             [BTN_HOLD] = EXP_BTN(6),
-            [BTN_SELECT] = {12, -1, true},
+            [BTN_SELECT] = EXP_BTN(7),  // encoder push
             [BTN_UP] = NO_BTN,
             [BTN_DOWN] = NO_BTN,
             [BTN_LEFT] = NO_BTN,
@@ -104,12 +108,12 @@ static const board_config_t s_board = {
             .charge_status_gpio = -1,
             .charge_status_active_low = true,
         },
-    .headphone_detect = 39,
+    .headphone_detect = -1,  // GPIO39 is the expander INT
     .headphone_detect_active_low = true,
     .usb_detect = -1,
     .usb_detect_active_high = true,
     .light_sensor_adc = -1,
-    .wake_gpio = 12,
+    .wake_gpio = 39,  // expander INT: any key wakes the player
     .flash_mb = 8,
 };
 

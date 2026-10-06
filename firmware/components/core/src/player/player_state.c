@@ -116,17 +116,58 @@ static FILE *open_state_file(const player_t *p, const char *name) {
     return NULL;
 }
 
+// Block-buffered line reader. A 20 000-entry queue.m3u8 is a few MB, and fgetc() takes and
+// releases the FILE lock for every byte on ESP-IDF: reading blocks keeps the restore (which
+// runs before the session is published) short.
+#define RD_BLOCK 4096u
+
+typedef struct {
+    FILE *f;
+    char *buf;
+    size_t len, pos;
+} rd_t;
+
+// Takes f (closed by rd_close() even when the buffer cannot be allocated).
+static bool rd_open(rd_t *r, FILE *f) {
+    r->f = f;
+    r->len = r->pos = 0;
+    r->buf = core_malloc(RD_BLOCK);
+    return r->buf != NULL;
+}
+
+static void rd_close(rd_t *r) {
+    core_free(r->buf);
+    r->buf = NULL;
+    if (r->f) fclose(r->f);
+    r->f = NULL;
+}
+
+static void rd_rewind(rd_t *r) {
+    rewind(r->f);
+    r->len = r->pos = 0;
+}
+
 // Reads one line (without CR/LF). Returns false at the end of the file. Overlong lines
 // are cut and the rest is skipped.
-static bool read_line(FILE *f, char *buf, size_t cap) {
+static bool read_line(rd_t *r, char *buf, size_t cap) {
     size_t n = 0;
-    int c;
     bool any = false;
-    while ((c = fgetc(f)) != EOF) {
+    for (;;) {
+        if (r->pos == r->len) {
+            r->len = fread(r->buf, 1, RD_BLOCK, r->f);
+            r->pos = 0;
+            if (r->len == 0) break;
+        }
+        const char *start = r->buf + r->pos;
+        const size_t avail = r->len - r->pos;
+        const char *nl = memchr(start, '\n', avail);
+        const size_t span = nl ? (size_t)(nl - start) : avail;
         any = true;
-        if (c == '\n') break;
-        if (c == '\r') continue;
-        if (n + 1 < cap) buf[n++] = (char)c;
+        for (size_t i = 0; i < span; i++) {
+            if (start[i] != '\r' && n + 1 < cap) buf[n++] = start[i];
+        }
+        r->pos += span + (nl ? 1 : 0);
+        if (nl) break;
     }
     buf[n] = 0;
     return any;
@@ -185,6 +226,7 @@ static int save_queue(player_t *p, const char *path, uint32_t *index_out, uint32
             uint32_t n = CORE_MIN(SAVE_SLICE, count - pos);
             core_mutex_lock(p->mu);
             changed = p->q.gen != gen;
+            const uint32_t lib_gen = p->q.lib_gen;  // a rescan may translate the ids between slices
             for (uint32_t i = 0; !changed && i < n; i++) {
                 const pq_item_t *it = pq_at(&p->q, pos + i);
                 ents[i].it = *it;
@@ -195,6 +237,7 @@ static int save_queue(player_t *p, const char *path, uint32_t *index_out, uint32
             core_mutex_unlock(p->mu);
             for (uint32_t i = 0; !changed && ok && i < n; i++) {
                 save_ent_t *e = &ents[i];
+                e->it.track_id = player_lib_id(p, e->it.track_id, lib_gen);
                 if (!e->path[0] && e->it.track_id != LIB_ID_NONE && lt &&
                     library_get_track(p->cfg.library, e->it.track_id, lt) == CORE_OK) {
                     core_strlcpy(e->path, lt->path, sizeof e->path);
@@ -319,8 +362,13 @@ static int read_ini(player_t *p, ini_t *ini) {
     memset(ini, 0, sizeof *ini);
     FILE *f = open_state_file(p, STATE_FILE);
     if (!f) return CORE_ENOTFOUND;
+    rd_t rd;
+    if (!rd_open(&rd, f)) {
+        rd_close(&rd);
+        return CORE_ENOMEM;
+    }
     char line[256];
-    while (read_line(f, line, sizeof line)) {
+    while (read_line(&rd, line, sizeof line)) {
         char *s = trim(line);
         if (!*s || *s == '#' || *s == ';') continue;
         char *eq = strchr(s, '=');
@@ -348,7 +396,7 @@ static int read_ini(player_t *p, ini_t *ini) {
             ini->repeat = !strcmp(val, "all") ? REPEAT_ALL : !strcmp(val, "one") ? REPEAT_ONE : REPEAT_OFF;
         }
     }
-    fclose(f);
+    rd_close(&rd);
     return CORE_OK;
 }
 
@@ -416,18 +464,20 @@ static int read_queue(player_t *p, pq_batch_t **out) {
     *out = NULL;
     FILE *f = open_state_file(p, QUEUE_FILE);
     if (!f) return CORE_ENOTFOUND;
+    rd_t rd;
+    bool rd_ok = rd_open(&rd, f);
     char *line = core_malloc(LINE_MAX);
     qline_t *ql = core_calloc(1, sizeof *ql);
-    if (!line || !ql) {
+    if (!rd_ok || !line || !ql) {
         core_free(line);
         core_free(ql);
-        fclose(f);
+        rd_close(&rd);
         return CORE_ENOMEM;
     }
     // Pass 1: size the batch.
     uint32_t n = 0;
     uint64_t pool = 1;
-    while (n < PLAYER_QUEUE_MAX && read_line(f, line, LINE_MAX)) {
+    while (n < PLAYER_QUEUE_MAX && read_line(&rd, line, LINE_MAX)) {
         const char *path = queue_line(p, ql, line);
         if (!path) continue;
         size_t len = strlen(path);
@@ -438,7 +488,7 @@ static int read_queue(player_t *p, pq_batch_t **out) {
     if (n == 0 || pool > UINT32_MAX / 2) {
         core_free(line);
         core_free(ql);
-        fclose(f);
+        rd_close(&rd);
         return n == 0 ? CORE_OK : CORE_ENOMEM;
     }
     pq_batch_t *b = pq_batch_new(n, (uint32_t)pool);
@@ -450,14 +500,15 @@ static int read_queue(player_t *p, pq_batch_t **out) {
         core_free(lt);
         core_free(line);
         core_free(ql);
-        fclose(f);
+        rd_close(&rd);
         return CORE_ENOMEM;
     }
     // Pass 2: entries in play order.
-    rewind(f);
+    rd_rewind(&rd);
     memset(ql, 0, sizeof *ql);
+    b->lib_gen = library_generation(p->cfg.library);  // of the ids resolve_id() finds
     bool all_keys = true;
-    while (b->count < n && read_line(f, line, LINE_MAX)) {
+    while (b->count < n && read_line(&rd, line, LINE_MAX)) {
         const char *path = queue_line(p, ql, line);
         if (!path) continue;
         if (!ql->have_emp) all_keys = false;
@@ -470,7 +521,7 @@ static int read_queue(player_t *p, pq_batch_t **out) {
     core_free(ql);
     core_free(lt);
     core_free(line);
-    fclose(f);
+    rd_close(&rd);
     if (b->count == 0) {
         pq_batch_free(b);
         core_free(keys);

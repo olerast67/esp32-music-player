@@ -3,9 +3,26 @@
 // into a PCM5102A (Lite) or a CS43131/CS43198 (Pro audio boards).
 //
 // The DAC follows the source rate (no resampling): open() switches clocks between tracks with
-// a pop-free sequence, pause() lets the DMA play out and then mutes, flush() drops what is
-// queued. Q31 samples go to the 32-bit slots unchanged, so 16/24/32-bit sources reach the DAC
-// bit-exact when the DSP is bypassed.
+// a pop-free sequence, pause() lets the DMA play out, mutes and stops the clocks, flush()
+// drops what is queued. Q31 samples go to the 32-bit slots unchanged, so 16/24/32-bit sources
+// reach the DAC bit-exact when the DSP is bypassed.
+//
+// Buffering: write() copies into a PCM FIFO in PSRAM (PLAYER_WIRED_FIFO_MS, 200 ms by default
+// at the current rate) and returns; a feeder task (core 1, priority 21, just above the audio
+// task) moves the FIFO into the I2S DMA with i2s_channel_write(). File opens, tags, CUE sheets
+// and scrobble lines at track boundaries run in the audio task and may take longer than the
+// ~43 ms the DMA holds; the FIFO covers them. The feeder holds io_lock around every DMA write;
+// every control operation (open, pause, flush, close) first stops it (feed_on = false, take
+// io_lock), so the I2S channel only changes while nobody writes to it. If the FIFO cannot be
+// allocated the sink writes straight into the DMA as before.
+//
+// Pause: the feeder stops (the FIFO keeps its audio), the DMA plays out, the DAC is muted
+// (PCM5102A XSMT low; CS4313x soft mute, then its PCM path powered down with MCLK_INT on
+// the internal oscillator, because MCLK may stop in light sleep), and the I2S channel is
+// disabled, which releases the driver's ESP_PM_APB_FREQ_MAX lock so the CPU can light-sleep.
+// Resume enables the channel (DMA preloaded with zeros), waits for the DAC to lock
+// (PCM5102A PLL ~5 ms; CS4313x power-up sequence) and only then unmutes. Mute always comes
+// before the clocks stop and the clocks before the unmute: no pops by design.
 #include <string.h>
 
 #include "audio_out.h"
@@ -14,10 +31,14 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_clock_output.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
+#include "wired_fifo.h"
 #include "wired_plan.h"
 
 static const char *TAG = "wired";
@@ -31,13 +52,26 @@ static const char *TAG = "wired";
 #define AUDIO_OUT_MCLK_VIA_APLL 0
 #endif
 
+#ifndef CONFIG_PLAYER_WIRED_FIFO_MS
+#define CONFIG_PLAYER_WIRED_FIFO_MS 200
+#endif
+
 #define I2S_PORT I2S_NUM_0  // CLK_OUT1 can only carry the I2S0 clock
 #define DMA_DESC_NUM 4
 #define DMA_FRAME_NUM 480
 #define DMA_TOTAL_FRAMES (DMA_DESC_NUM * DMA_FRAME_NUM)
 #define MUTE_SETTLE_MS 20   // PCM5102A soft-mute ramp / CS4313x zero-cross mute before cutting audio
-#define XSMT_RELOCK_MS 5    // PCM5102A: zeros play this long after a clock change before XSMT goes high
+#define XSMT_RELOCK_MS 5    // PCM5102A: zeros play this long after the clocks start before XSMT goes high
 #define PAUSED_WRITE_SLEEP_MS 10
+
+#define FIFO_MIN_MS 40u              // smallest FIFO tried when PSRAM is short
+#define FEED_STACK 2560              // i2s_channel_write only; the feeder never logs
+#define FEED_PRIO 21                 // above the audio task (20): the DMA is refilled first
+#define FEED_CORE 1                  // next to the audio task (core 0 has Bluetooth, Wi-Fi, UI)
+#define FEED_CHUNK_FRAMES DMA_FRAME_NUM  // one DMA buffer per write: io_lock is held briefly
+#define FEED_WRITE_TIMEOUT_MS 100    // the DMA frees a buffer every <= 11 ms while running
+#define FEED_QUIT_WAIT_MS 1000
+#define RATE_DRAIN_SLACK_MS 200      // bound of the FIFO drain before a rate change, beyond its length
 
 typedef struct {
     audio_sink_t sink;
@@ -47,18 +81,35 @@ typedef struct {
     cs4313x_t *cs;
     i2s_chan_handle_t tx;
     esp_clock_output_mapping_handle_t mclk_out;
-    bool enabled;      // I2S channel running
+    volatile bool enabled;  // I2S channel running
+    bool suspended;         // paused with the channel disabled (CS4313x powered down)
     bool paused;
     bool muted;
     bool gpio_ready;
     audio_format_t fmt;
     wired_clock_plan_t plan;
     uint8_t vol_code;
-    // Playback level estimate: frames queued in DMA ahead of the DAC. The DMA drains at
-    // exactly the sample rate, so a leaky bucket (level at time t) is accurate enough for
-    // buffered_frames() and for waiting until the tail of a track has been played.
+
+    // DMA level estimate: frames queued in DMA ahead of the DAC (lvl_frames at lvl_us, of
+    // which the first lvl_zeros are the zeros preloaded at enable). The DMA drains at exactly
+    // the sample rate, so a leaky bucket is accurate enough for buffered_frames() and for
+    // waiting until the tail has played. Written by the feeder, read by the audio task.
+    portMUX_TYPE lvl_mux;
     int64_t lvl_us;
     uint32_t lvl_frames;
+    uint32_t lvl_zeros;
+
+    // FIFO and feeder (fifo.buf == NULL: no FIFO, write() goes straight to the DMA).
+    wired_fifo_t fifo;
+    uint32_t fifo_ms;
+    TaskHandle_t feeder;
+    SemaphoreHandle_t io_lock;      // feeder: around each DMA write; control ops: while they run
+    SemaphoreHandle_t space;        // the feeder freed FIFO space
+    SemaphoreHandle_t feeder_done;  // the feeder task ended
+    volatile bool feed_on;          // the feeder may write (channel enabled, not paused)
+    volatile bool feeder_quit;
+    volatile uint32_t feed_errors;  // failed DMA writes (logged by the audio task)
+    uint32_t feed_errors_logged;
 } wired_t;
 
 static const uint8_t k_zeros[512];
@@ -67,22 +118,50 @@ static const uint8_t k_zeros[512];
 
 static void sleep_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) + 1); }
 
-static uint32_t level_now(wired_t *w) {
-    if (!w->enabled || !w->plan.sample_rate) return 0;
-    int64_t dt = esp_timer_get_time() - w->lvl_us;
-    if (dt < 0) dt = 0;
-    uint64_t played = (uint64_t)dt * w->plan.sample_rate / 1000000u;
-    return played >= w->lvl_frames ? 0 : w->lvl_frames - (uint32_t)played;
+// Frames still in the DMA at this moment (zeros included) and how many of them are zeros.
+static uint32_t dma_level(wired_t *w, uint32_t *zeros_left) {
+    uint32_t total = 0, zeros = 0;
+    uint32_t rate = w->plan.sample_rate;
+    taskENTER_CRITICAL(&w->lvl_mux);
+    if (w->enabled && rate) {
+        int64_t dt = esp_timer_get_time() - w->lvl_us;
+        if (dt < 0) dt = 0;
+        uint64_t played = (uint64_t)dt * rate / 1000000u;
+        total = played >= w->lvl_frames ? 0 : w->lvl_frames - (uint32_t)played;
+        zeros = played >= w->lvl_zeros ? 0 : w->lvl_zeros - (uint32_t)played;
+    }
+    taskEXIT_CRITICAL(&w->lvl_mux);
+    if (zeros > total) zeros = total;
+    if (zeros_left) *zeros_left = zeros;
+    return total;
 }
 
-static void level_set(wired_t *w, uint32_t frames) {
-    w->lvl_frames = frames > DMA_TOTAL_FRAMES ? DMA_TOTAL_FRAMES : frames;
+// Real audio in the DMA (the preloaded zeros are not queued audio).
+static uint32_t dma_audio_level(wired_t *w) {
+    uint32_t zeros = 0;
+    uint32_t total = dma_level(w, &zeros);
+    return total - zeros;
+}
+
+static void dma_level_set(wired_t *w, uint32_t frames, uint32_t zeros) {
+    if (frames > DMA_TOTAL_FRAMES) frames = DMA_TOTAL_FRAMES;
+    if (zeros > frames) zeros = frames;
+    taskENTER_CRITICAL(&w->lvl_mux);
+    w->lvl_frames = frames;
+    w->lvl_zeros = zeros;
     w->lvl_us = esp_timer_get_time();
+    taskEXIT_CRITICAL(&w->lvl_mux);
 }
 
-// Wait until everything written so far has left the DMA (bounded: 1920 frames).
-static void drain(wired_t *w) {
-    uint32_t lvl = level_now(w);
+static void dma_level_add(wired_t *w, uint32_t frames) {
+    uint32_t zeros = 0;
+    uint32_t total = dma_level(w, &zeros);
+    dma_level_set(w, total + frames, zeros);
+}
+
+// Wait until everything in the DMA has played (bounded: 1920 frames).
+static void drain_dma(wired_t *w) {
+    uint32_t lvl = dma_level(w, NULL);
     if (!lvl || !w->plan.sample_rate) return;
     sleep_ms((uint32_t)((uint64_t)lvl * 1000u / w->plan.sample_rate) + 2);
 }
@@ -151,8 +230,18 @@ static int channel_enable(wired_t *w) {
         return CORE_EIO;
     }
     w->enabled = true;
-    level_set(w, DMA_TOTAL_FRAMES);
+    dma_level_set(w, DMA_TOTAL_FRAMES, DMA_TOTAL_FRAMES);
     return CORE_OK;
+}
+
+// Stops the clocks (releases the driver's PM lock). The DAC must be muted already.
+static void channel_disable(wired_t *w) {
+    if (w->enabled) {
+        esp_err_t err = i2s_channel_disable(w->tx);
+        if (err != ESP_OK) ESP_LOGW(TAG, "I2S disable: %s", esp_err_to_name(err));
+    }
+    w->enabled = false;
+    dma_level_set(w, 0, 0);
 }
 
 static void log_clocks(wired_t *w) {
@@ -213,14 +302,116 @@ static int channel_create(wired_t *w, const wired_clock_plan_t *plan) {
 
 static void channel_destroy(wired_t *w) {
     if (!w->tx) return;
-    if (w->enabled) i2s_channel_disable(w->tx);
-    w->enabled = false;
+    channel_disable(w);
     if (w->mclk_out) {
         esp_clock_output_stop(w->mclk_out);
         w->mclk_out = NULL;
     }
     i2s_del_channel(w->tx);
     w->tx = NULL;
+}
+
+// Clocks on (zeros first), DAC locked on them, still muted. On failure the channel is left
+// disabled, so the next open() goes through the whole start again.
+static int output_up(wired_t *w) {
+    int rc = channel_enable(w);
+    if (rc) return rc;
+    if (w->cs) {
+        // After an I2C failure (or a reset) the driver forgets the chip; probing again resets
+        // it and loads the static setup, so the volume is written again too.
+        rc = cs4313x_probe(w->cs);
+        if (!rc) rc = cs4313x_set_volume(w->cs, w->vol_code);
+        if (!rc) rc = cs4313x_start(w->cs, &w->plan);
+        if (rc) {
+            ESP_LOGE(TAG, "DAC start at %u Hz: %s", (unsigned)w->plan.sample_rate, core_err_name(rc));
+            cs4313x_stop(w->cs);  // back to RCO before the clocks stop
+            channel_disable(w);
+            return rc;
+        }
+    } else {
+        sleep_ms(XSMT_RELOCK_MS);  // the PCM5102A PLL locks on BCK while the zeros play
+    }
+    return CORE_OK;
+}
+
+// Mute, DAC PCM path down (CS4313x: MCLK_INT to RCO), clocks off.
+static void output_down(wired_t *w) {
+    if (!w->enabled) return;
+    dac_mute(w, true, true);
+    if (w->cs && cs4313x_running(w->cs)) {
+        int rc = cs4313x_stop(w->cs);
+        if (rc) ESP_LOGW(TAG, "DAC stop: %s", core_err_name(rc));
+    }
+    channel_disable(w);
+}
+
+// ---------------------------------------------------------------- feeder ----
+
+static void feeder_task(void *arg) {
+    wired_t *w = (wired_t *)arg;
+    while (!w->feeder_quit) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // no timeout: nothing wakes the CPU while paused
+        while (!w->feeder_quit) {
+            xSemaphoreTake(w->io_lock, portMAX_DELAY);
+            const int32_t *span = NULL;
+            uint32_t n = (w->feed_on && w->enabled) ? wired_fifo_peek(&w->fifo, &span) : 0;
+            if (!n) {
+                xSemaphoreGive(w->io_lock);
+                break;
+            }
+            if (n > FEED_CHUNK_FRAMES) n = FEED_CHUNK_FRAMES;
+            size_t written = 0;
+            esp_err_t err = i2s_channel_write(w->tx, span, (size_t)n * WIRED_FRAME_BYTES, &written,
+                                              FEED_WRITE_TIMEOUT_MS);
+            uint32_t done = (uint32_t)(written / WIRED_FRAME_BYTES);
+            if (done) {
+                wired_fifo_consume(&w->fifo, done);
+                dma_level_add(w, done);
+            }
+            xSemaphoreGive(w->io_lock);
+            if (done) xSemaphoreGive(w->space);
+            if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+                w->feed_errors++;
+                vTaskDelay(pdMS_TO_TICKS(10));  // do not spin on a broken channel
+                break;
+            }
+        }
+    }
+    xSemaphoreGive(w->feeder_done);
+    vTaskDelete(NULL);
+}
+
+// Stop the feeder and keep it out of the I2S channel until feed_release().
+static void feed_stop(wired_t *w) {
+    if (!w->feeder) return;
+    w->feed_on = false;
+    xSemaphoreTake(w->io_lock, portMAX_DELAY);  // waits for a DMA write in progress (<= 1 buffer)
+}
+
+// The feeder runs while the channel is enabled and the sink is not paused.
+static void feed_release(wired_t *w) {
+    if (!w->feeder) return;
+    w->feed_on = w->enabled && !w->paused;
+    xSemaphoreGive(w->io_lock);
+    if (w->feed_on) xTaskNotifyGive(w->feeder);
+}
+
+// Let the FIFO play out through the running feeder (before a clock change). Bounded.
+static void fifo_drain(wired_t *w) {
+    if (!w->feeder || !w->feed_on || !w->plan.sample_rate) return;
+    uint32_t lvl = wired_fifo_level(&w->fifo);
+    if (!lvl) return;
+    int64_t deadline = esp_timer_get_time() +
+                       (int64_t)((uint64_t)lvl * 1000000u / w->plan.sample_rate) + RATE_DRAIN_SLACK_MS * 1000;
+    xTaskNotifyGive(w->feeder);
+    while (wired_fifo_level(&w->fifo) && esp_timer_get_time() < deadline) xSemaphoreTake(w->space, pdMS_TO_TICKS(20));
+}
+
+static void log_feed_errors(wired_t *w) {
+    uint32_t e = w->feed_errors;
+    if (e == w->feed_errors_logged) return;
+    w->feed_errors_logged = e;
+    ESP_LOGE(TAG, "I2S write failed (%u times)", (unsigned)e);
 }
 
 // ------------------------------------------------------------------ sink ops ----
@@ -240,53 +431,43 @@ static int first_start(wired_t *w, const wired_clock_plan_t *plan) {
     }
     rc = channel_create(w, plan);
     if (rc) return rc;
-    rc = channel_enable(w);
-    if (rc) goto fail;
-    if (w->cs) {
-        cs4313x_set_volume(w->cs, w->vol_code);
-        rc = cs4313x_start(w->cs, plan);
-        if (rc) goto fail;
+    if (w->paused) {
+        w->suspended = true;  // resume brings the output up
     } else {
-        sleep_ms(XSMT_RELOCK_MS);
+        rc = output_up(w);
+        if (rc) {
+            channel_destroy(w);
+            return rc;
+        }
     }
     gpio_out(w->board->audio.amp_enable, 1);
     return CORE_OK;
-fail:
-    channel_destroy(w);
-    return rc;
 }
 
+// The feeder is stopped (wired_open); the FIFO was drained through it before.
 static int rate_change(wired_t *w, const wired_clock_plan_t *plan) {
-    // Let the tail of the previous track play (auto-clear sends zeros after it), then mute.
-    drain(w);
-    dac_mute(w, true, true);
-    if (w->cs) {
-        // Example 5-16: PCM power-down and MCLK_INT to RCO before the ESP32 touches MCLK.
-        int rc = cs4313x_stop(w->cs);
-        if (rc) ESP_LOGW(TAG, "DAC stop: %s", core_err_name(rc));
-    }
+    uint32_t left = wired_fifo_level(&w->fifo);
+    if (left) ESP_LOGW(TAG, "rate change drops %u queued frames", (unsigned)left);
+    wired_fifo_reset(&w->fifo);
+    // The tail in the DMA plays (auto-clear sends zeros after it), then mute, DAC to RCO,
+    // clocks off.
+    drain_dma(w);
+    output_down(w);
     i2s_std_clk_config_t clk = clk_config(plan);
-    esp_err_t err = ESP_OK;
-    if (w->enabled) err = i2s_channel_disable(w->tx);  // not enabled after an earlier failure
-    w->enabled = false;
-    if (err == ESP_OK) err = i2s_channel_reconfig_std_clock(w->tx, &clk);
+    esp_err_t err = i2s_channel_reconfig_std_clock(w->tx, &clk);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "clock switch to %u Hz: %s", (unsigned)plan->sample_rate, esp_err_to_name(err));
+        w->suspended = false;
         return CORE_EIO;
     }
     w->plan = *plan;
-    int rc = channel_enable(w);
-    if (rc) return rc;
     log_clocks(w);
-    if (w->cs) {
-        // After an I2C failure the driver forgets the chip; probing again resets it.
-        rc = cs4313x_probe(w->cs);
-        if (!rc) rc = cs4313x_start(w->cs, plan);
-        if (rc) return rc;
-    } else {
-        sleep_ms(XSMT_RELOCK_MS);  // PCM5102A re-locks its PLL on the new BCK while zeros play
+    if (w->paused) {
+        w->suspended = true;
+        return CORE_OK;
     }
-    return CORE_OK;
+    w->suspended = false;
+    return output_up(w);
 }
 
 static int wired_open(audio_sink_t *s, const audio_format_t *fmt) {
@@ -299,29 +480,34 @@ static int wired_open(audio_sink_t *s, const audio_format_t *fmt) {
     int rc = wired_clock_plan(w->dac, w->route, fmt->sample_rate, &plan);
     if (rc) return rc;
 
-    if (w->tx && w->enabled && w->plan.sample_rate == plan.sample_rate) {
-        w->fmt = *fmt;  // same clocks (bit depth may differ, the slot is 32 bits anyway): gapless
+    // Gapless only when the output really runs at this rate: after a failed DAC start the
+    // channel is disabled and the whole start is repeated.
+    bool running = w->enabled && (!w->cs || cs4313x_running(w->cs));
+    bool up = w->tx && (running || w->suspended);
+    bool same = up && w->plan.sample_rate == plan.sample_rate;
+    // A clock change: what is queued plays at the old rate first (the player normally drained
+    // it already), through the feeder, which still runs.
+    if (!same && w->tx) fifo_drain(w);
+    feed_stop(w);
+    if (same) {
+        w->fmt = *fmt;  // same clocks (bit depth may differ, the slot is 32 bits anyway)
     } else {
         rc = w->tx ? rate_change(w, &plan) : first_start(w, &plan);
         if (rc) {
             ESP_LOGE(TAG, "open %u Hz failed: %s", (unsigned)fmt->sample_rate, core_err_name(rc));
+            feed_release(w);
             return rc;
         }
         w->fmt = *fmt;
     }
-    if (!w->paused) dac_mute(w, false, false);
+    if (w->fifo.buf) wired_fifo_set_limit(&w->fifo, wired_fifo_frames_for_ms(plan.sample_rate, w->fifo_ms));
+    if (!w->paused && w->enabled) dac_mute(w, false, false);
+    feed_release(w);
     return CORE_OK;
 }
 
-static int32_t wired_write(audio_sink_t *s, const int32_t *pcm, uint32_t frames, uint32_t timeout_ms) {
-    wired_t *w = (wired_t *)s->ctx;
-    if (!w->enabled) return CORE_EINVAL;
-    if (!frames) return 0;
-    if (!pcm) return CORE_EINVAL;
-    if (w->paused) {
-        sleep_ms(timeout_ms < PAUSED_WRITE_SLEEP_MS ? timeout_ms : PAUSED_WRITE_SLEEP_MS);
-        return 0;
-    }
+// Without a FIFO: straight into the DMA (blocks while it is full).
+static int32_t write_direct(wired_t *w, const int32_t *pcm, uint32_t frames, uint32_t timeout_ms) {
     // Q31 left-justified in 32-bit slots is exactly what the DAC takes: no conversion.
     // DMA buffers hold whole frames, so the driver never splits a frame across a timeout.
     size_t written = 0;
@@ -331,67 +517,175 @@ static int32_t wired_write(audio_sink_t *s, const int32_t *pcm, uint32_t frames,
         return CORE_EIO;
     }
     uint32_t done = (uint32_t)(written / WIRED_FRAME_BYTES);
-    if (done) level_set(w, level_now(w) + done);
+    if (done) dma_level_add(w, done);
+    return (int32_t)done;
+}
+
+static int32_t wired_write(audio_sink_t *s, const int32_t *pcm, uint32_t frames, uint32_t timeout_ms) {
+    wired_t *w = (wired_t *)s->ctx;
+    if (!w->tx || (!w->enabled && !w->suspended)) return CORE_EINVAL;
+    if (!frames) return 0;
+    if (!pcm) return CORE_EINVAL;
+    if (w->paused) {
+        sleep_ms(timeout_ms < PAUSED_WRITE_SLEEP_MS ? timeout_ms : PAUSED_WRITE_SLEEP_MS);
+        return 0;
+    }
+    if (!w->fifo.buf) return write_direct(w, pcm, frames, timeout_ms);
+    log_feed_errors(w);
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    uint32_t done = 0;
+    for (;;) {
+        uint32_t n = wired_fifo_write(&w->fifo, pcm + (size_t)done * 2u, frames - done);
+        if (n) {
+            done += n;
+            xTaskNotifyGive(w->feeder);  // higher priority: it refills the DMA before we go on
+        }
+        if (done >= frames) break;
+        int64_t left_us = deadline - esp_timer_get_time();
+        if (left_us <= 0) break;
+        // FIFO full: wait until the feeder moved a DMA buffer's worth, in slices so the
+        // deadline holds.
+        uint32_t wait_ms = (uint32_t)(left_us / 1000);
+        if (wait_ms > 20) wait_ms = 20;
+        xSemaphoreTake(w->space, pdMS_TO_TICKS(wait_ms) + 1);
+    }
     return (int32_t)done;
 }
 
 static void wired_pause(audio_sink_t *s, bool paused) {
     wired_t *w = (wired_t *)s->ctx;
     if (paused == w->paused) return;
+    feed_stop(w);
     w->paused = paused;
-    if (!w->enabled) return;
     if (paused) {
-        // Nothing is dropped: what sits in the DMA plays out, then the output is muted while
-        // the channel keeps running (auto-clear sends zeros).
-        drain(w);
-        dac_mute(w, true, false);
-    } else {
+        if (w->enabled) {
+            // Nothing is dropped: the FIFO keeps its audio, what sits in the DMA plays out,
+            // then mute and clocks off (the CPU may light-sleep from here on).
+            drain_dma(w);
+            output_down(w);
+            w->suspended = true;
+        }
+    } else if (w->tx && !w->enabled) {
+        // Suspended by the pause (or left down by a failed DAC start: try again).
+        w->suspended = false;
+        if (output_up(w) == CORE_OK) dac_mute(w, false, false);  // clocks and lock first, then unmute
+    } else if (w->enabled) {
         dac_mute(w, false, false);
     }
+    feed_release(w);
 }
 
 static void wired_flush(audio_sink_t *s) {
     wired_t *w = (wired_t *)s->ctx;
-    if (!w->enabled) return;
-    bool was_muted = w->muted;
-    dac_mute(w, true, true);
-    // Disable, overwrite every DMA buffer with zeros, enable: the queued audio is gone.
-    // MCLK keeps running while the channel is disabled (i2s_common.h), so the CS4313x is safe.
-    if (i2s_channel_disable(w->tx) == ESP_OK) {
-        w->enabled = false;
-        if (channel_enable(w) != CORE_OK) return;
+    if (!w->tx) return;
+    feed_stop(w);
+    wired_fifo_reset(&w->fifo);
+    if (w->enabled) {
+        bool was_muted = w->muted;
+        dac_mute(w, true, true);
+        // Disable, overwrite every DMA buffer with zeros, enable: the queued audio is gone.
+        // MCLK keeps running while the channel is disabled for this moment (i2s_common.h), so
+        // the CS4313x stays up.
+        if (i2s_channel_disable(w->tx) == ESP_OK) {
+            w->enabled = false;
+            if (channel_enable(w) == CORE_OK && !w->cs) sleep_ms(XSMT_RELOCK_MS);
+        }
+        if (w->enabled && !was_muted && !w->paused) dac_mute(w, false, false);
     }
-    if (!was_muted && !w->paused) dac_mute(w, false, false);
+    feed_release(w);
 }
 
 static int wired_set_volume_db(audio_sink_t *s, float db) {
     wired_t *w = (wired_t *)s->ctx;
     if (!w->cs) return -1;  // PCM5102A: no hardware volume, the player uses software volume
+    // Straight to the DAC, which is behind the FIFO: heard at once.
     w->vol_code = cs4313x_volume_code(db);
     return cs4313x_set_volume(w->cs, w->vol_code);
 }
 
-static uint32_t wired_buffered_frames(audio_sink_t *s) { return level_now((wired_t *)s->ctx); }
+static uint32_t wired_buffered_frames(audio_sink_t *s) {
+    wired_t *w = (wired_t *)s->ctx;
+    return wired_fifo_level(&w->fifo) + dma_audio_level(w);
+}
 
 static void wired_describe_op(audio_sink_t *s, char *out, size_t out_size) {
     wired_t *w = (wired_t *)s->ctx;
-    wired_describe(wired_dac_name(w->dac), w->enabled ? &w->fmt : NULL, out, out_size);
+    wired_describe(wired_dac_name(w->dac), (w->enabled || w->suspended) ? &w->fmt : NULL, out, out_size);
 }
 
 static void wired_close(audio_sink_t *s) {
     wired_t *w = (wired_t *)s->ctx;
+    feed_stop(w);
+    wired_fifo_reset(&w->fifo);
     if (w->tx) {
-        if (w->enabled) dac_mute(w, true, true);
-        if (w->cs) cs4313x_stop(w->cs);  // output down, MCLK_INT on RCO before MCLK stops
+        output_down(w);  // mute, CS4313x output down and MCLK_INT on RCO before MCLK stops
+        if (w->cs && cs4313x_running(w->cs)) cs4313x_stop(w->cs);
         gpio_out(w->board->audio.amp_enable, 0);
         channel_destroy(w);
     }
     w->paused = false;
+    w->suspended = false;
     memset(&w->fmt, 0, sizeof w->fmt);
     memset(&w->plan, 0, sizeof w->plan);
+    feed_release(w);
 }
 
 // ------------------------------------------------------------------ public ----
+
+// FIFO for fifo_ms at the highest rate, smaller when PSRAM is short, none as the last resort.
+static void fifo_create(wired_t *w, uint32_t max_rate) {
+    w->fifo_ms = CONFIG_PLAYER_WIRED_FIFO_MS;
+    for (uint32_t ms = w->fifo_ms; ms >= FIFO_MIN_MS; ms /= 2) {
+        uint32_t frames = wired_fifo_frames_for_ms(max_rate, ms);
+        if (wired_fifo_init(&w->fifo, frames) == CORE_OK) {
+            if (ms < w->fifo_ms) ESP_LOGW(TAG, "PSRAM short: %u ms output FIFO instead of %u", (unsigned)ms,
+                                          (unsigned)w->fifo_ms);
+            w->fifo_ms = ms;
+            return;
+        }
+    }
+    ESP_LOGE(TAG, "no memory for the output FIFO: writing straight to the I2S DMA (43 ms)");
+    w->fifo_ms = 0;
+}
+
+static bool feeder_start(wired_t *w) {
+    w->io_lock = xSemaphoreCreateMutex();
+    w->space = xSemaphoreCreateBinary();
+    w->feeder_done = xSemaphoreCreateBinary();
+    if (!w->io_lock || !w->space || !w->feeder_done) return false;
+    // Internal RAM stack: the feeder runs while the flash cache may be off (card and flash
+    // writes elsewhere) and must never touch PSRAM for its stack.
+    if (xTaskCreatePinnedToCore(feeder_task, "i2s_feed", FEED_STACK, w, FEED_PRIO, &w->feeder, FEED_CORE) != pdPASS) {
+        w->feeder = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void feeder_stop(wired_t *w) {
+    if (w->feeder) {
+        feed_stop(w);
+        w->feeder_quit = true;
+        xSemaphoreGive(w->io_lock);
+        xTaskNotifyGive(w->feeder);
+        if (xSemaphoreTake(w->feeder_done, pdMS_TO_TICKS(FEED_QUIT_WAIT_MS)) != pdTRUE) {
+            ESP_LOGE(TAG, "feeder task did not stop");
+            vTaskDelete(w->feeder);  // blocked on its notification or io_lock: safe to delete
+        }
+        w->feeder = NULL;
+    }
+    if (w->io_lock) vSemaphoreDelete(w->io_lock);
+    if (w->space) vSemaphoreDelete(w->space);
+    if (w->feeder_done) vSemaphoreDelete(w->feeder_done);
+    w->io_lock = w->space = w->feeder_done = NULL;
+}
+
+static void wired_free(wired_t *w) {
+    feeder_stop(w);
+    wired_fifo_free(&w->fifo);
+    cs4313x_destroy(w->cs);
+    heap_caps_free(w);
+}
 
 audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_handle_t i2c) {
     if (!board) return NULL;
@@ -401,13 +695,15 @@ audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_hand
         ESP_LOGE(TAG, "%s needs the I2C bus and a MCLK pin", wired_dac_name(dac));
         return NULL;
     }
-    wired_t *w = (wired_t *)core_calloc(1, sizeof *w);
+    // Internal RAM: the feeder and the audio task share it (spinlock, flags).
+    wired_t *w = (wired_t *)heap_caps_calloc(1, sizeof *w, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!w) return NULL;
     w->board = board;
     w->dac = dac;
     w->route = !cs ? WIRED_MCLK_ROUTE_NONE : AUDIO_OUT_MCLK_VIA_APLL ? WIRED_MCLK_ROUTE_APLL : WIRED_MCLK_ROUTE_I2S0;
     w->muted = true;
     w->vol_code = 0x78;  // -60 dB until the player sets a volume (CS4313x reset default)
+    portMUX_INITIALIZE(&w->lvl_mux);
     if (cs) {
         cs4313x_config_t cc = {
             .bus = i2c,
@@ -416,9 +712,17 @@ audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_hand
             .expected = dac,
         };
         if (cs4313x_create(&cc, &w->cs) != CORE_OK) {
-            core_free(w);
+            heap_caps_free(w);
             return NULL;
         }
+    }
+    uint32_t max_rate = wired_max_rate(dac, board->audio.max_sample_rate, w->route);
+    fifo_create(w, max_rate);
+    if (w->fifo.buf && !feeder_start(w)) {
+        ESP_LOGE(TAG, "cannot start the I2S feeder: writing straight to the I2S DMA");
+        feeder_stop(w);
+        wired_fifo_free(&w->fifo);
+        w->fifo_ms = 0;
     }
     gpio_setup(w);
 
@@ -435,8 +739,8 @@ audio_sink_t *wired_sink_create(const board_config_t *board, i2c_master_bus_hand
     s->buffered_frames = wired_buffered_frames;
     s->describe = wired_describe_op;
     s->close = wired_close;
-    ESP_LOGI(TAG, "%s, up to %u Hz", wired_dac_name(dac),
-             (unsigned)wired_max_rate(dac, board->audio.max_sample_rate, w->route));
+    ESP_LOGI(TAG, "%s, up to %u Hz, %u ms FIFO (%u KiB PSRAM)", wired_dac_name(dac), (unsigned)max_rate,
+             (unsigned)w->fifo_ms, (unsigned)((size_t)w->fifo.capacity * WIRED_FIFO_FRAME_BYTES / 1024u));
     return s;
 }
 
@@ -448,8 +752,7 @@ void wired_sink_destroy(audio_sink_t *sink) {
     wired_t *w = as_wired(sink);
     if (!w) return;
     wired_close(sink);
-    cs4313x_destroy(w->cs);
-    core_free(w);
+    wired_free(w);
 }
 
 const char *wired_sink_dac_name(const audio_sink_t *sink) {

@@ -437,6 +437,108 @@ TEST(backlight_gamma) {
     CHECK(monotonic);
 }
 
+// ------------------------------------------------------- expander INT reads ----
+TEST(exp_sched_without_int_reads_every_poll) {
+    exp_sched_t s;
+    exp_sched_init(&s, false, 0);
+    for (uint32_t t = 0; t < 100; t += 10) {
+        CHECK(exp_sched_should_read(&s, false, false, t));
+        CHECK(!exp_sched_after_read(&s, true, true, t));  // the level means nothing without INT
+    }
+    CHECK(!s.stuck);
+}
+
+TEST(exp_sched_reads_on_int_and_fallback) {
+    exp_sched_t s;
+    exp_sched_init(&s, true, 1000);
+    CHECK(exp_sched_should_read(&s, false, false, 1000));  // first poll reads
+    exp_sched_after_read(&s, true, false, 1000);
+    // Idle and INT high: only the fallback poll.
+    CHECK(!exp_sched_should_read(&s, false, false, 1010));
+    CHECK(!exp_sched_should_read(&s, false, false, 1099));
+    CHECK(exp_sched_should_read(&s, false, false, 1100));
+    exp_sched_after_read(&s, true, false, 1100);
+    // INT low: read at once.
+    CHECK(exp_sched_should_read(&s, true, false, 1110));
+    exp_sched_after_read(&s, true, false, 1110);
+    // A key is busy (held or debouncing): read every poll, INT or not.
+    CHECK(exp_sched_should_read(&s, false, true, 1120));
+    // A failed read is retried on the next poll.
+    exp_sched_after_read(&s, false, false, 1120);
+    CHECK(exp_sched_should_read(&s, false, false, 1130));
+    exp_sched_after_read(&s, true, false, 1130);
+    CHECK(!exp_sched_should_read(&s, false, false, 1140));
+    // Wrap-safe time.
+    exp_sched_init(&s, true, 0xFFFFFFF0u);
+    exp_sched_after_read(&s, true, false, 0xFFFFFFF0u);
+    CHECK(!exp_sched_should_read(&s, false, false, 0x00000010u));
+    CHECK(exp_sched_should_read(&s, false, false, 0x00000060u));
+}
+
+TEST(exp_sched_bounce_is_not_stuck) {
+    exp_sched_t s;
+    exp_sched_init(&s, true, 0);
+    exp_sched_after_read(&s, true, false, 0);
+    // A bouncing contact: INT low again right after some reads, but never for 200 ms.
+    for (uint32_t t = 10; t < 2000; t += 10) {
+        bool low_after = (t / 10) % 3 != 0;
+        CHECK(!exp_sched_after_read(&s, true, low_after, t));
+    }
+    CHECK(exp_sched_int_usable(&s));
+}
+
+TEST(exp_sched_stuck_low_line) {
+    exp_sched_t s;
+    exp_sched_init(&s, true, 0);
+    bool reported = false;
+    uint32_t t = 0;
+    for (; t <= 400 && !reported; t += 10) {
+        CHECK(exp_sched_should_read(&s, true, false, t));
+        reported = exp_sched_after_read(&s, true, true, t);
+    }
+    CHECK(reported);
+    CHECK(t >= INPUT_INT_STUCK_MS && t <= INPUT_INT_STUCK_MS + 20);
+    CHECK(!exp_sched_int_usable(&s));
+    // From now on every poll reads, and the stuck state is reported once.
+    CHECK(exp_sched_should_read(&s, false, false, t + 1));
+    CHECK(!exp_sched_after_read(&s, true, true, t + 10));
+    // Failed reads while low do not count as stuck (the bus is the problem, not INT).
+    exp_sched_init(&s, true, 0);
+    for (uint32_t u = 0; u < 1000; u += 10) CHECK(!exp_sched_after_read(&s, false, true, u));
+    CHECK(exp_sched_int_usable(&s));
+}
+
+TEST(exp_sched_int_missing_with_pull_up) {
+    exp_sched_t s;
+    exp_sched_init(&s, true, 0);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, false, 0), EXP_READ_INT);  // first read
+    exp_sched_after_read(&s, true, false, 0);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, false, 50), EXP_READ_NONE);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, true, 50), EXP_READ_BUSY);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, false, 100), EXP_READ_FALLBACK);
+    // Changes seen while a key is busy or after INT say nothing against the line.
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_BUSY, true));
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_INT, true));
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_FALLBACK, false));
+    // One change only the fallback read found (a race with the INT sample): not yet.
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_FALLBACK, true));
+    CHECK(exp_sched_int_usable(&s));
+    // INT announcing a change in between resets the count.
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_INT, true));
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_FALLBACK, true));
+    CHECK(exp_sched_int_usable(&s));
+    // The second unannounced change: the wire is missing, poll fast from now on.
+    CHECK(exp_sched_note_levels(&s, EXP_READ_FALLBACK, true));
+    CHECK(!exp_sched_int_usable(&s));
+    CHECK(s.stuck);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, false, 101), EXP_READ_ALWAYS);
+    CHECK(!exp_sched_note_levels(&s, EXP_READ_ALWAYS, true));  // reported once
+    // Without INT nothing is counted.
+    exp_sched_init(&s, false, 0);
+    CHECK_EQ_INT(exp_sched_reason(&s, false, false, 0), EXP_READ_ALWAYS);
+    for (int i = 0; i < 5; i++) CHECK(!exp_sched_note_levels(&s, EXP_READ_FALLBACK, true));
+}
+
 // ------------------------------------------------------------------ board ----
 TEST(board_pins_lite) {
     const board_config_t *b = board_get();
@@ -445,9 +547,27 @@ TEST(board_pins_lite) {
     CHECK_STR(b->name, "lite-devkitc");
     // BOOT (GPIO0) is free on Lite, so input.c may use it as a second BACK key.
     CHECK(!board_gpio_in_use(b, 0));
-    const int used[] = {18, 23, 5, 27, 32, 14, 13, 19, 15, 26, 25, 33, 4, 21, 22, 34, 35, 12, 36, 39};
+    const int used[] = {18, 23, 5, 27, 32, 14, 13, 19, 15, 26, 25, 33, 4, 21, 22, 34, 35, 36, 39};
     for (unsigned i = 0; i < sizeof used / sizeof used[0]; i++) CHECK(board_gpio_in_use(b, used[i]));
     CHECK(!board_gpio_in_use(b, 2));
+    // GPIO12 is the MTDI flash-voltage strap: a pull-up on it stops the module from booting.
+    CHECK(!board_gpio_in_use(b, 12));
+    CHECK(b->wake_gpio != 12);
+    // Encoder push on the expander, INT on GPIO39 (input only, external pull-up), which is
+    // also the wake line; no headphone detect.
+    CHECK_EQ_INT(b->buttons[BTN_SELECT].gpio, -1);
+    CHECK_EQ_INT(b->buttons[BTN_SELECT].expander_bit, 7);
+    CHECK_EQ_INT(b->expander.int_gpio, 39);
+    CHECK_EQ_INT(b->wake_gpio, 39);
+    CHECK_EQ_INT(b->headphone_detect, -1);
+    for (int i = 0; i < BTN_COUNT; i++) {
+        CHECK(b->buttons[i].gpio != 12);
+        CHECK(b->buttons[i].gpio != 39);
+        // Every expander bit is used once at most.
+        for (int j = i + 1; j < BTN_COUNT; j++) {
+            if (b->buttons[i].expander_bit >= 0) CHECK(b->buttons[i].expander_bit != b->buttons[j].expander_bit);
+        }
+    }
     CHECK(!board_gpio_in_use(b, -1));
     CHECK(!board_gpio_in_use(NULL, 18));
     // What the input layer relies on.
@@ -509,6 +629,11 @@ TEST_MAIN(
     RUN(hours_left)
     RUN(percent_rate_estimate)
     RUN(backlight_gamma)
+    RUN(exp_sched_without_int_reads_every_poll)
+    RUN(exp_sched_reads_on_int_and_fallback)
+    RUN(exp_sched_bounce_is_not_stuck)
+    RUN(exp_sched_stuck_low_line)
+    RUN(exp_sched_int_missing_with_pull_up)
     RUN(board_pins_lite)
     RUN(board_gpio_in_use_synthetic)
 )

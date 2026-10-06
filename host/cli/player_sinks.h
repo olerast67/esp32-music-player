@@ -306,7 +306,10 @@ static inline int wav_sink_open(wav_sink_t *w, const char *path, uint32_t force_
     fwrite(h, 1, sizeof h, w->f);
     audio_sink_t *s = &w->sink;
     s->name = "wav";
-    s->caps = SINK_CAP_BITPERFECT | SINK_CAP_RATE_SWITCH | SINK_CAP_DOP;
+    // 24 bit: the top 24 bits of each sample are stored unchanged. 16 bit: dithered here like
+    // the Bluetooth sink, so the DSP does not dither a second time.
+    s->caps = w->out_bits == 16 ? SINK_CAP_DITHERS | SINK_CAP_RATE_SWITCH
+                                : SINK_CAP_BITPERFECT | SINK_CAP_RATE_SWITCH | SINK_CAP_DOP;
     s->ctx = w;
     s->negotiate = wavs_negotiate;
     s->open = wavs_open;

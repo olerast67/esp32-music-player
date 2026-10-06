@@ -33,6 +33,7 @@ typedef struct {
     uint32_t shown_flags;
     bool seek_mode;
     bool has_track;
+    bool cover_pending;  // the placeholder is shown, the picture is decoded on the next tick
 } np_st_t;
 
 // ---------------------------------------------------------------------------
@@ -43,9 +44,24 @@ static lv_image_dsc_t s_cover_dsc;
 static char s_cover_key[CORE_PATH_MAX + 24];
 static bool s_cover_ok;
 
+// Tracks of one album share the picture: the folder (cover.jpg) and the size of the
+// embedded image identify it, so an album is decoded once instead of at every track.
+static void cover_key(const player_status_t *ps, char *key, size_t n) {
+    char dir[CORE_PATH_MAX];
+    core_path_dirname(ps->path, dir, sizeof dir);
+    snprintf(key, n, "%s#%lu", dir, ps->cover_offset ? (unsigned long)ps->cover_size : 0ul);
+}
+
+static bool cover_cached(const player_status_t *ps) {
+    char key[sizeof s_cover_key];
+    cover_key(ps, key, sizeof key);
+    return strcmp(key, s_cover_key) == 0;
+}
+
+// May take long (a large JPEG from the card): called only for a lit screen.
 static bool cover_load(const player_status_t *ps) {
     char key[sizeof s_cover_key];
-    snprintf(key, sizeof key, "%s#%lu", ps->path, (unsigned long)ps->cover_offset);
+    cover_key(ps, key, sizeof key);
     if (strcmp(key, s_cover_key) == 0) return s_cover_ok;
     core_strlcpy(s_cover_key, key, sizeof s_cover_key);
     s_cover_ok = false;
@@ -209,9 +225,12 @@ static void layout_texts(np_st_t *st, const player_status_t *ps) {
     lv_obj_set_pos(st->pos, COL_X, COVER_Y + COVER - lv_font_get_line_height(UI_FONT_SMALL) + 3);
 }
 
-static void update_cover(np_st_t *st, const player_status_t *ps) {
+// decode = false: a picture that is not cached yet is left for np_tick, so a track change
+// (several NEXT presses, an album boundary) never waits for a JPEG decoder.
+static void update_cover(np_st_t *st, const player_status_t *ps, bool decode) {
     const ui_theme_colors_t *t = theme();
-    bool ok = cover_load(ps);
+    st->cover_pending = !decode && !cover_cached(ps);
+    bool ok = !st->cover_pending && cover_load(ps);
     if (ok) {
         lv_image_set_src(st->cover_img, &s_cover_dsc);
         lv_obj_invalidate(st->cover_img);
@@ -342,7 +361,7 @@ static void np_update(np_st_t *st, bool force) {
         st->track_sig = sig;
         st->track_sig_valid = true;
         layout_texts(st, ps);
-        update_cover(st, ps);
+        update_cover(st, ps, false);
         force = true;
     }
     update_progress(st, ps, force);
@@ -488,6 +507,7 @@ static void np_build(ui_screen_t *s, lv_obj_t *root) {
     np_build_track(st, root);
     update_mode_colors(st);
     np_update(st, true);
+    if (st->cover_pending) update_cover(st, ps, true);  // opened by the user: show it at once
 }
 
 static void np_unbuild(ui_screen_t *s) {
@@ -504,7 +524,7 @@ static bool np_input(ui_screen_t *s, const ui_input_t *in) {
         if (st->seek_mode)
             player_cmd_seek_relative_ms(p, (int32_t)in->steps * SEEK_STEP_MS);
         else
-            player_cmd_volume_step(p, in->steps);
+            player_cmd_volume_step(p, ui_value_steps(in->steps, 1));  // 1 dB per event, never a jump
         return true;
     case UI_IN_SELECT:
         if (!st->has_track) return true;
@@ -522,6 +542,9 @@ static bool np_input(ui_screen_t *s, const ui_input_t *in) {
 
 static void np_event(ui_screen_t *s, const core_event_t *ev) {
     np_st_t *st = s->st;
+    // A dark screen draws nothing (no layout, no cover from the card); waking it sends
+    // EV_NONE, which brings everything up to date.
+    if (!ui_screen_is_on()) return;
     const player_status_t *ps = ui_status();
     bool has = ps->queue_length > 0;
     if (has != st->has_track) {
@@ -555,6 +578,7 @@ static void np_tick(ui_screen_t *s, uint32_t now) {
         return;
     }
     np_update(st, false);
+    if (st->cover_pending) update_cover(st, ps, true);
 }
 
 const ui_screen_ops_t scr_now_ops = {

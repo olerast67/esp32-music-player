@@ -32,10 +32,10 @@ The player serves its web interface and this JSON API in Wi-Fi mode, at `http://
 `GET /api/status` is polled about once a second. Every field below is always present.
 
 ```json
-{"player": {...}, "battery": {...}, "storage": {...}, "wifi": {...}, "library": {...}, "version": "0.1.0"}
+{"player": {...}, "battery": {...}, "storage": {...}, "wifi": {...}, "library": {...}, "version": "0.1.0+lite"}
 ```
 
-`version` is the firmware version.
+`version` is the firmware version with the board tag (`0.1.0+lite`, `0.2.0-dev+abc1234.lite` for a development build).
 
 ### `player`
 
@@ -207,7 +207,7 @@ Out-of-range numbers are clamped, not rejected: only values that cannot be parse
 | Key | Type | Range / values | Default | Notes |
 |---|---|---|---|---|
 | `brightness` | int | 1..100 % | `60` | |
-| `auto_brightness` | bool | | `on` | |
+| `auto_brightness` | bool | | `on` | no effect in 0.1: there is no light sensor driver yet (Lite has no sensor) |
 | `screen_timeout_s` | int | 0..3600 s | `15` | 0 = never |
 | `theme` | enum | `dark`, `light`, `contrast` | `dark` | |
 | `lang` | enum | `ru`, `en` | `ru` | language of the player's screen |
@@ -280,12 +280,12 @@ Preset names: 1..47 bytes of UTF-8, no `/ \ : * ? " < > |` or control characters
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/system` | | see below |
-| POST | `/api/ota` | raw `firmware.bin`, `Content-Length` required | `{"ok": true, "version": "0.2.0"}`, then the player reboots into the new image |
+| POST | `/api/ota` | raw `firmware.bin`, `Content-Length` required | `{"ok": true, "version": "0.2.0+lite"}`, then the player reboots into the new image |
 | POST | `/api/reboot` | | `{"ok": true}`, the player restarts right after the answer |
 
-`GET /api/system`: `{"firmware": "0.1.0", "board": "lite-devkitc", "dac": "PCM5102A", "idf": "v6.1", "free_internal": N, "min_free_internal": N, "free_psram": N, "uptime_s": N, "project": "esp32-music-player", "built": "Sep 30 2026 12:00:00", "elf_sha256": "0123456789abcdef", "partition": "ota_0", "update_partition": "ota_1", "update_max_bytes": N}`.
+`GET /api/system`: `{"firmware": "0.1.0+lite", "board": "lite-devkitc", "dac": "PCM5102A", "idf": "v6.1", "free_internal": N, "min_free_internal": N, "free_psram": N, "uptime_s": N, "project": "esp32-music-player", "built": "Sep 30 2026 12:00:00", "elf_sha256": "0123456789abcdef", "partition": "ota_0", "update_partition": "ota_1", "update_max_bytes": N}`.
 
-OTA streams the image into the other OTA partition. Before the first flash write it checks the image header (ESP32 image, this chip, an application of this project) and refuses a wrong file with 400; 413 when the image does not fit. Playback stops during the update. The new image boots in "pending verify" state and must pass its self-test, otherwise the bootloader returns to the old one. A second update before the reboot is 409.
+OTA streams the image into the other OTA partition. Before the first flash write it checks the image header (ESP32 image, this chip, an application of this project, the same board tag after `+` or `.` at the end of the version, for example `+lite`) and refuses a wrong file with 400 and a message such as `this firmware is built for another board`; 413 when the image does not fit. Playback stops during the update. The new image boots in "pending verify" state and must pass its self-test, otherwise the bootloader returns to the old one. A second update before the reboot is 409.
 
 ## Static files
 

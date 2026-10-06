@@ -11,14 +11,16 @@ void theme_set(ui_theme_t id) {
     ui_theme_colors_t t;
     switch (id) {
     case THEME_LIGHT:
+        // The theme for daylight: every text colour keeps 4.5:1 or more against bg and
+        // surface, and white text on the accent too (12-16 px text on a 2" screen).
         t.bg = hex(0xF4F4F2);
         t.surface = hex(0xFFFFFF);
         t.text = hex(0x15171A);
         t.text_dim = hex(0x5F6670);
-        t.accent = hex(0xE8572A);
+        t.accent = hex(0xC63F15);
         t.on_accent = hex(0xFFFFFF);
-        t.good = hex(0x1E9E5A);
-        t.warn = hex(0xB07800);
+        t.good = hex(0x187E48);
+        t.warn = hex(0x946500);
         t.divider = lv_color_mix(t.text, t.bg, 36);
         t.track = lv_color_mix(t.text, t.bg, 44);
         t.icon_off = lv_color_mix(t.text_dim, t.bg, 120);

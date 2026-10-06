@@ -83,6 +83,17 @@ void dsp_configure(dsp_t *d, const dsp_config_t *cfg, uint32_t sample_rate, uint
 void dsp_set_replaygain(dsp_t *d, float track_gain_db, float track_peak, float album_gain_db, float album_peak,
                         bool album_context);
 void dsp_process(dsp_t *d, int32_t *pcm, uint32_t frames);  // in place
+// Most frames dsp_process_out() adds to a chunk: the limiter delay line (about 1 ms).
+#define DSP_DRAIN_MAX 128u
+// dsp_process() with room for more output. While active the chain delays the audio by the
+// limiter lookahead. When it goes to bypass (a gain ramp ended at unity, or dsp_configure()
+// switched every stage off), that delayed audio is played out instead of dropped: after
+// the chunk when the switch happened inside this call, before it when it happened earlier.
+// Later chunks pass bit-exact. pcm holds `frames` frames and has room for cap_frames;
+// returns the frames now in pcm. frames may be 0 (only the delayed audio, e.g. at the end of
+// the stream). Without room for DSP_DRAIN_MAX more frames the delayed audio is dropped, as
+// dsp_process() does.
+uint32_t dsp_process_out(dsp_t *d, int32_t *pcm, uint32_t frames, uint32_t cap_frames);
 void dsp_reset(dsp_t *d);                                   // clear filter state (seek, track change)
 bool dsp_is_bypass(const dsp_t *d);
 uint32_t dsp_active_flags(const dsp_t *d);

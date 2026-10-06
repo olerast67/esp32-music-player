@@ -61,6 +61,11 @@ uint32_t pcm_fifo_free_frames(const pcm_fifo_t *f);
 // Convert interleaved stereo Q31 to s16 with TPDF dither (pcm_q31_to_s16_dither, state kept
 // by the caller per stream) straight into the FIFO. Returns frames stored (<= frames).
 uint32_t pcm_fifo_write_q31(pcm_fifo_t *f, const int32_t *pcm, uint32_t frames, uint32_t *dither_state);
+// Same with a gain applied before the dither (the sink's own volume): gain_q30 is linear,
+// 1 << 30 = unity (or more: no change), 0 = silence.
+#define PCM_FIFO_GAIN_UNITY (1 << 30)
+uint32_t pcm_fifo_write_q31_gain(pcm_fifo_t *f, const int32_t *pcm, uint32_t frames, uint32_t *dither_state,
+                                 int32_t gain_q30);
 // Store already converted s16 frames. Returns frames stored.
 uint32_t pcm_fifo_write_s16(pcm_fifo_t *f, const int16_t *pcm, uint32_t frames);
 // Drop everything written so far. Takes effect at the consumer's next read; level() already
@@ -75,6 +80,9 @@ uint32_t pcm_fifo_level(const pcm_fifo_t *f);
 // prebuffer level are drained and running dry is not counted as an underrun.
 // Returns the number of real frames delivered.
 uint32_t pcm_fifo_read(pcm_fifo_t *f, int16_t *out, uint32_t frames, bool producer_idle);
+// Consumer: drop everything queued now (a pending flush included) and wait for the prebuffer
+// level again.
+void pcm_fifo_discard(pcm_fifo_t *f);
 
 #ifdef __cplusplus
 }

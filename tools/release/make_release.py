@@ -12,8 +12,17 @@ For every board it writes to the output folder:
   esp32-music-player-<version>-<board>.elf       symbols for decoding crash dumps (--elf)
   manifest-<board>.json                          ESP Web Tools manifest for the web flasher
 
+`package` checks that the app image carries the release version: esp_app_desc_t.version
+must be "<version>+<board>" ("<version>.<board>" when the version has build metadata),
+which is what firmware/CMakeLists.txt makes of -DPLAYER_VERSION=<version>.
+
+`licenses` writes esp32-music-player-<version>-licenses.txt: NOTICE, the texts of the
+licenses used in the firmware and the notices of ESP-IDF parts that are too long for
+NOTICE (COPYING.picolibc, read from the ESP-IDF tree).
+
 `site` turns those files into a static web flasher (web-flasher/index.html, manifests
-and images in firmware/), ready for GitHub Pages or `python -m http.server`.
+and images in firmware/, the license file as licenses.txt), ready for GitHub Pages or
+`python -m http.server`.
 
 Offsets and flash settings come from <build-dir>/flasher_args.json written by idf.py,
 the app size limit from the partition table in the build folder.
@@ -23,6 +32,7 @@ Usage:
       --build lite=firmware/build-lite --build pro=firmware/build-pro --out dist
   python tools/release/make_release.py package --board lite --build-dir firmware/build-lite \\
       --version 0.1.0 --out dist
+  python tools/release/make_release.py licenses --version 0.1.0 --idf-path "$IDF_PATH" --out dist
   python tools/release/make_release.py site --dist dist --out dist/web-flasher --zip
   python tools/release/make_release.py checksums --dist dist
 """
@@ -57,6 +67,31 @@ PART_TYPE_APP = 0x00
 
 VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+_-]{0,63}$")
 BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+# esp_image_header_t (24 bytes) and the first esp_image_segment_header_t (8 bytes) precede
+# esp_app_desc_t: magic word, secure version, 2 reserved words, then version[32] and
+# project_name[32] (components/esp_app_format/include/esp_app_desc.h).
+IMAGE_MAGIC = 0xE9
+APP_DESC_OFFSET = 24 + 8
+APP_DESC_MAGIC = 0xABCD5432
+APP_DESC_VERSION = APP_DESC_OFFSET + 16
+APP_DESC_PROJECT = APP_DESC_VERSION + 32
+
+# License texts in LICENSES/ that apply to code in the firmware image: the same list as the
+# on-device bundle in firmware/components/app/CMakeLists.txt.
+FIRMWARE_LICENSES = [
+    ("Apache License 2.0 (firmware, ESP-IDF, espressif/mdns)", "Apache-2.0.txt"),
+    ("MIT License (LVGL, stb_vorbis, FreeRTOS, Xtensa HAL, http_parser)", "MIT.txt"),
+    ("MIT No Attribution (dr_flac)", "MIT-0.txt"),
+    ("CC0 1.0 Universal (minimp3)", "CC0-1.0.txt"),
+    ("SIL Open Font License 1.1 (Inter, Font Awesome font)", "OFL-1.1.txt"),
+    ("Creative Commons Attribution 4.0 (Font Awesome icons)", "CC-BY-4.0.txt"),
+]
+# Notices of ESP-IDF parts in the firmware image that NOTICE only points to (too long for the
+# on-device viewer), relative to $IDF_PATH/components.
+IDF_NOTICE_FILES = [
+    ("picolibc, the C library (COPYING.picolibc from ESP-IDF)", "esp_libc/COPYING.picolibc"),
+]
 
 
 class ReleaseError(Exception):
@@ -112,6 +147,27 @@ def parse_partition_table(data: bytes) -> List[Partition]:
     if not parts:
         raise ReleaseError("partition table is empty")
     return parts
+
+
+def read_app_desc(path: str) -> Tuple[str, str]:
+    """(version, project name) from the esp_app_desc_t of an ESP-IDF app image."""
+    with open(path, "rb") as f:
+        head = f.read(APP_DESC_PROJECT + 32)
+    if len(head) < APP_DESC_PROJECT + 32 or head[0] != IMAGE_MAGIC:
+        raise ReleaseError(f"{path} is not an ESP32 app image")
+    (magic,) = struct.unpack_from("<I", head, APP_DESC_OFFSET)
+    if magic != APP_DESC_MAGIC:
+        raise ReleaseError(f"{path} has no application description (esp_app_desc_t)")
+
+    def text(off: int) -> str:
+        return head[off:off + 32].split(b"\0", 1)[0].decode("ascii", "replace")
+
+    return text(APP_DESC_VERSION), text(APP_DESC_PROJECT)
+
+
+def image_version(version: str, board: str) -> str:
+    """The version string firmware/CMakeLists.txt makes of -DPLAYER_VERSION and the board."""
+    return f"{version}.{board}" if "+" in version else f"{version}+{board}"
 
 
 def app_slot_size(parts: Sequence[Partition]) -> int:
@@ -228,12 +284,23 @@ def manifest_for(board: str, version: str, full_name: str) -> dict:
 
 
 def package(board: str, build_dir: str, version: str, out_dir: str, merger: str = "auto",
-            with_elf: bool = False, log=print) -> Dict[str, str]:
+            with_elf: bool = False, check_version: bool = True, log=print) -> Dict[str, str]:
     if not BOARD_RE.match(board):
         raise ReleaseError(f"invalid board name '{board}'")
     version = normalize_version(version)
     info = read_build(build_dir)
     names = file_names(version, board)
+
+    # The version in the image is what Settings -> About, /api/system and the OTA checks
+    # report; a release whose images say something else cannot be told apart in bug reports.
+    built, _project = read_app_desc(info.app_path)
+    expected = image_version(version, board)
+    if built != expected:
+        msg = (f"{board}: the app image reports version '{built}', the release is '{expected}': "
+               f"build it with -DPLAYER_VERSION={version}")
+        if check_version:
+            raise ReleaseError(msg)
+        log(f"warning: {msg}")
     os.makedirs(out_dir, exist_ok=True)
 
     app_size = os.path.getsize(info.app_path)
@@ -275,9 +342,37 @@ def package(board: str, build_dir: str, version: str, out_dir: str, merger: str 
     return outputs
 
 
+def licenses_name(version: str) -> str:
+    return f"{PROJECT}-{version}-licenses.txt"
+
+
+def write_licenses(version: str, out_dir: str, idf_path: str, repo_root: str = REPO_ROOT, log=print) -> str:
+    """One text file with every notice and license text that the firmware binary must carry."""
+    version = normalize_version(version)
+    sources = [("NOTICE", os.path.join(repo_root, "NOTICE"))]
+    sources += [(title, os.path.join(repo_root, "LICENSES", name)) for title, name in FIRMWARE_LICENSES]
+    sources += [(title, os.path.join(idf_path, "components", *rel.split("/"))) for title, rel in IDF_NOTICE_FILES]
+    parts = []
+    for title, path in sources:
+        if not os.path.isfile(path):
+            raise ReleaseError(f"license file not found: {path}")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            body = f.read().replace("\r\n", "\n").rstrip("\n")
+        parts.append(f"==== {title} ====\n\n{body}\n")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, licenses_name(version))
+    head = (f"{PROJECT} {version}: copyright notices and license texts of the software in the firmware.\n"
+            "Source code: https://github.com/olerast67/esp32-music-player\n\n")
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(head + "\n\n".join(parts))
+    log(f"licenses: {out} ({os.path.getsize(out)} bytes)")
+    return out
+
+
 def build_site(dist: str, out: str, site_src: str = DEFAULT_SITE_SRC, make_zip: bool = False,
                log=print) -> str:
-    """Static web flasher: index.html and assets from site_src, manifests and images from dist."""
+    """Static web flasher: index.html and assets from site_src, manifests and images from dist,
+    and the license file of the release as licenses.txt."""
     manifests = sorted(f for f in os.listdir(dist) if re.match(r"^manifest-[a-z0-9-]+\.json$", f))
     if not manifests:
         raise ReleaseError(f"no manifest-*.json in {dist}: run the package step first")
@@ -309,7 +404,12 @@ def build_site(dist: str, out: str, site_src: str = DEFAULT_SITE_SRC, make_zip: 
                     raise ReleaseError(f"{man} refers to {rel}, but {src} does not exist")
                 shutil.copyfile(src, os.path.join(out, rel))
         shutil.copyfile(os.path.join(dist, man), os.path.join(out, man))
-    log(f"site: {out} ({', '.join(manifests)})")
+    lic = sorted(f for f in os.listdir(dist) if f.endswith("-licenses.txt"))
+    if lic:
+        shutil.copyfile(os.path.join(dist, lic[-1]), os.path.join(out, "licenses.txt"))
+    else:
+        log("site: no *-licenses.txt in the dist folder, the page hides its license link")
+    log(f"site: {out} ({', '.join(manifests + lic)})")
 
     if make_zip:
         zip_path = out.rstrip("/\\") + ".zip"
@@ -361,6 +461,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--out", default="dist")
     p.add_argument("--merger", choices=("auto", "esptool", "python"), default="auto")
     p.add_argument("--elf", action="store_true", help="also copy the ELF file")
+    p.add_argument("--no-version-check", action="store_true",
+                   help="package even when the app image reports another version")
+
+    lic = sub.add_parser("licenses", help="notices and license texts of the firmware in one file")
+    lic.add_argument("--version", required=True)
+    lic.add_argument("--idf-path", default=os.environ.get("IDF_PATH", ""), help="ESP-IDF tree (default: $IDF_PATH)")
+    lic.add_argument("--out", default="dist")
 
     s = sub.add_parser("site", help="static web flasher from packaged boards")
     s.add_argument("--dist", default="dist")
@@ -379,11 +486,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a.add_argument("--merger", choices=("auto", "esptool", "python"), default="auto")
     a.add_argument("--elf", action="store_true")
     a.add_argument("--site-src", default=DEFAULT_SITE_SRC)
+    a.add_argument("--no-version-check", action="store_true")
+    a.add_argument("--idf-path", default=os.environ.get("IDF_PATH", ""),
+                   help="ESP-IDF tree for the license file (default: $IDF_PATH; without it no license file)")
 
     args = ap.parse_args(argv)
     try:
         if args.cmd == "package":
-            package(args.board, args.build_dir, args.version, args.out, args.merger, args.elf)
+            package(args.board, args.build_dir, args.version, args.out, args.merger, args.elf,
+                    check_version=not args.no_version_check)
+        elif args.cmd == "licenses":
+            if not args.idf_path:
+                raise ReleaseError("licenses: pass --idf-path or set IDF_PATH")
+            write_licenses(args.version, args.out, args.idf_path)
         elif args.cmd == "site":
             build_site(args.dist, args.out, args.site_src, args.zip)
         elif args.cmd == "checksums":
@@ -391,7 +506,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             version = normalize_version(args.version)
             for board, build_dir in args.build:
-                package(board, build_dir, version, args.out, args.merger, args.elf)
+                package(board, build_dir, version, args.out, args.merger, args.elf,
+                        check_version=not args.no_version_check)
+            if args.idf_path:
+                write_licenses(version, args.out, args.idf_path)
+            else:
+                print("make_release: no --idf-path and no IDF_PATH, the license file is not written")
             build_site(args.out, os.path.join(args.out, f"{PROJECT}-{version}-web-flasher"), args.site_src,
                        make_zip=True)
             shutil.rmtree(os.path.join(args.out, f"{PROJECT}-{version}-web-flasher"))

@@ -44,6 +44,12 @@ typedef struct {
 void net_scan_info(net_scan_info_t *out);
 void net_scan_requested(void);  // a rescan was just started through the API
 
+// HTTP requests in progress (the auto power-off waits while the web interface is used).
+void net_activity_begin(void);
+void net_activity_end(void);
+// The stop bit is set: long transfers end so the server can stop (net_stop).
+bool net_stopping(void);
+
 // Status shared between the worker, event handlers and API readers.
 void net_status_update(wifi_state_t state, const char *ssid, const char *password, const char *address);
 void net_status_set_clients(uint32_t clients);

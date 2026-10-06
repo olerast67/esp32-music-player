@@ -9,11 +9,18 @@
 extern "C" {
 #endif
 
+// Output resolution. The negotiated bits describe the format for the bit-perfect check; the
+// capabilities say how many bits of each Q31 sample really reach the DAC, which sets the
+// DSP dither: SINK_CAP_DITHERS -> no DSP dither (Q31 out), SINK_CAP_BITPERFECT -> at least
+// 24 bits, neither -> the negotiated bits.
 enum {
     SINK_CAP_HW_VOLUME = 1u << 0,   // set_volume_db works; DSP software volume stays off
     SINK_CAP_DOP = 1u << 1,         // accepts DoP frames
-    SINK_CAP_BITPERFECT = 1u << 2,  // passes samples unchanged when rates match
+    // Passes the Q31 samples unchanged (at least their top 24 bits, e.g. 32-bit I2S slots)
+    // whatever the negotiated bits, so it is bit-perfect when the rates match.
+    SINK_CAP_BITPERFECT = 1u << 2,
     SINK_CAP_RATE_SWITCH = 1u << 3, // can change sample rate between tracks
+    SINK_CAP_DITHERS = 1u << 4,     // the sink reduces Q31 to its bit depth with its own TPDF dither
 };
 
 typedef struct audio_sink audio_sink_t;

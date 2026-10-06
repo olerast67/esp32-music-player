@@ -4,10 +4,16 @@
 // ui_input_t into a queue that the UI task reads; the UI decides what HOLD blocks.
 //
 // Polling: every 10 ms while anything happens or the screen is on, every 40 ms otherwise.
+// With an expander INT line (Lite GPIO39, Pro GPIO36) the expander is read only when INT is
+// low, while one of its keys is busy, and every 100 ms as a fallback (input_logic.h,
+// exp_sched_t); an INT line stuck low, or one that misses changes (wire not connected),
+// switches to reading on every 10 ms poll.
+// After a deep-sleep wake by a key, that key is ignored until it is released.
 // An enabled PCNT unit holds an ESP_PM_APB_FREQ_MAX lock (its glitch filter counts APB
 // cycles), which keeps the CPU at >= 80 MHz and forbids light sleep. So while the screen is
 // off and nothing moved for 3 s the unit is disabled; the task then samples the A/B pins
 // each poll and posts UI_IN_WAKE on the first movement, which re-enables counting.
+#include <stdio.h>
 #include <string.h>
 
 #include "core/events.h"
@@ -15,6 +21,7 @@
 #include "driver/pulse_cnt.h"
 #include "esp_log.h"
 #include "esp_pm.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -43,6 +50,7 @@ static const char *TAG = "hmi.input";
 #define PCNT_GLITCH_NS 1000
 #define EXP_FAILS_TO_RECOVER 20    // 200 ms of failed expander reads
 #define EXP_RECOVER_INTERVAL_MS 1000
+#define WAKE_READ_TRIES 5          // expander reads at start after a wake by a key
 #define PENDING_STEPS_MAX (INPUT_ROTATE_MAX_STEPS * 4)
 
 static struct {
@@ -52,6 +60,7 @@ static struct {
 
     btn_machine_t btn[BTN_COUNT];
     bool btn_present[BTN_COUNT];
+    bool btn_on_exp[BTN_COUNT];  // read from the expander (only)
     int8_t boot_back_gpio;  // Lite: BOOT button (GPIO0) as a second BACK
 
     level_debounce_t hold;
@@ -62,6 +71,8 @@ static struct {
 
     bool exp_needed;
     bool exp_valid;
+    int8_t int_gpio;        // expander INT, -1 = none
+    exp_sched_t sched;
     uint16_t exp_levels;
     uint32_t exp_fails;
     uint32_t exp_last_recover_ms;
@@ -85,7 +96,7 @@ static struct {
     uint32_t next_battery_ms;
     bool battery_first;
     uint32_t drops;
-} s_in = {.boot_back_gpio = -1, .last_ab = -1};
+} s_in = {.boot_back_gpio = -1, .last_ab = -1, .int_gpio = -1};
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -166,6 +177,35 @@ static void read_expander(uint32_t now) {
          (uint32_t)(now - s_in.exp_last_recover_ms) >= EXP_RECOVER_INTERVAL_MS)) {
         s_in.exp_last_recover_ms = now;
         hmi_i2c_recover();
+    }
+}
+
+static bool int_low(void) { return s_in.int_gpio >= 0 && gpio_get_level((gpio_num_t)s_in.int_gpio) == 0; }
+
+// A key on the expander is pressed or debouncing (its release must be seen even if INT is
+// missed), or the HOLD switch on it is debouncing.
+static bool expander_busy(void) {
+    for (int b = 0; b < BTN_COUNT; b++) {
+        if (s_in.btn_present[b] && s_in.btn_on_exp[b] && btn_machine_busy(&s_in.btn[b])) return true;
+    }
+    return s_in.hold_present && s_in.btn_on_exp[BTN_HOLD] && s_in.hold.pending;
+}
+
+static void poll_expander(uint32_t now) {
+    if (!s_in.exp_needed) return;
+    exp_read_t why = exp_sched_reason(&s_in.sched, int_low(), expander_busy(), now);
+    if (why == EXP_READ_NONE) return;
+    bool had = s_in.exp_valid;
+    uint16_t before = s_in.exp_levels;
+    read_expander(now);
+    bool ok = s_in.exp_fails == 0;
+    if (exp_sched_after_read(&s_in.sched, ok, int_low(), now)) {
+        ESP_LOGW(TAG, "expander INT on GPIO%d stays low: not connected? Polling the keys every %d ms", s_in.int_gpio,
+                 POLL_ACTIVE_MS);
+    }
+    if (ok && had && exp_sched_note_levels(&s_in.sched, why, s_in.exp_levels != before)) {
+        ESP_LOGW(TAG, "expander INT on GPIO%d misses key changes: not connected? Polling the keys every %d ms",
+                 s_in.int_gpio, POLL_ACTIVE_MS);
     }
 }
 
@@ -337,7 +377,7 @@ static bool poll_once(uint32_t now) {
     bool activity = false;
     bool busy = false;
 
-    read_expander(now);
+    poll_expander(now);
 
     if (s_in.hold_present) {
         if (level_debounce_update(&s_in.hold, pin_active(&s_in.board->buttons[BTN_HOLD]), now)) {
@@ -374,7 +414,9 @@ static bool poll_once(uint32_t now) {
     }
 
     if (activity || busy) s_in.last_activity_ms = now;
-    return busy || screen || s_in.pending_steps || s_in.hold_unsent ||
+    // An INT line stuck low: the keys on the expander are only seen by fast polling.
+    bool int_stuck = s_in.exp_needed && s_in.sched.stuck;
+    return busy || screen || int_stuck || s_in.pending_steps || s_in.hold_unsent ||
            (uint32_t)(now - s_in.last_activity_ms) < ACTIVE_LINGER_MS;
 }
 
@@ -414,6 +456,7 @@ QueueHandle_t input_init(const board_config_t *board) {
         }
         if (on_gpio) config_input_pin(p->gpio, p->active_low);
         if (on_exp) s_in.exp_needed = true;
+        s_in.btn_on_exp[b] = on_exp && !on_gpio;
         if (b == BTN_HOLD) {
             s_in.hold_present = on_gpio || on_exp;
         } else {
@@ -430,11 +473,31 @@ QueueHandle_t input_init(const board_config_t *board) {
 #endif
 
     uint32_t now = now_ms();
+    if (s_in.exp_needed && board->expander.int_gpio >= 0) {
+        // Open drain, active low: the board carries the pull-up (GPIO34..39 have none).
+        s_in.int_gpio = board->expander.int_gpio;
+        config_input_pin(s_in.int_gpio, true);
+    }
+    exp_sched_init(&s_in.sched, s_in.int_gpio >= 0, now);
+    // Woken from deep sleep by a key (wake GPIO or expander INT): that key must not act as
+    // well. btn_machine_init() ignores keys held now until they are released, so the
+    // expander read has to succeed here; retry a few times.
+    const uint32_t causes = esp_sleep_get_wakeup_causes();
+    bool key_wake = (causes & ((1u << ESP_SLEEP_WAKEUP_EXT0) | (1u << ESP_SLEEP_WAKEUP_EXT1))) != 0;
     read_expander(now);
+    for (int i = 1; key_wake && s_in.exp_needed && s_in.exp_fails && i < WAKE_READ_TRIES; i++) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        read_expander(now_ms());
+    }
+    exp_sched_after_read(&s_in.sched, s_in.exp_fails == 0, int_low(), now);
+    bool wake_key_held = false;
     for (int b = 0; b < BTN_COUNT; b++) {
         if (!s_in.btn_present[b]) continue;
-        btn_machine_init(&s_in.btn[b], input_button_action((board_button_t)b), button_raw((board_button_t)b), now);
+        bool held = button_raw((board_button_t)b);
+        btn_machine_init(&s_in.btn[b], input_button_action((board_button_t)b), held, now);
+        if (held) wake_key_held = true;
     }
+    if (key_wake) ESP_LOGI(TAG, "woken by a key%s", wake_key_held ? ": ignored until released" : "");
     if (s_in.hold_present) {
         level_debounce_init(&s_in.hold, pin_active(&board->buttons[BTN_HOLD]), HOLD_DEBOUNCE_MS, now);
         s_in.hold_active = s_in.hold.stable;
@@ -460,8 +523,14 @@ QueueHandle_t input_init(const board_config_t *board) {
         s_in.task = NULL;
         return NULL;
     }
+    char exp_mode[24] = "unused";
+    if (s_in.exp_needed && s_in.int_gpio >= 0) {
+        snprintf(exp_mode, sizeof exp_mode, "INT on GPIO%d", s_in.int_gpio);
+    } else if (s_in.exp_needed) {
+        snprintf(exp_mode, sizeof exp_mode, "polled");
+    }
     ESP_LOGI(TAG, "input ready: HOLD %s, headphone detect %s, expander %s", s_in.hold_present ? "yes" : "no",
-             s_in.hp_present ? "yes" : "no", s_in.exp_needed ? "polled" : "unused");
+             s_in.hp_present ? "yes" : "no", exp_mode);
     return s_in.queue;
 }
 

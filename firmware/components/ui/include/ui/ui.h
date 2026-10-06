@@ -18,7 +18,8 @@ extern "C" {
 #define UI_HEIGHT 240
 
 typedef enum {
-    UI_IN_ROTATE = 0,     // steps: +N clockwise, -N counter-clockwise (already accelerated)
+    UI_IN_ROTATE = 0,     // steps: +N clockwise, -N counter-clockwise (already accelerated;
+                          // value editors such as the volume clamp them per event)
     UI_IN_SELECT,         // wheel center / encoder push
     UI_IN_SELECT_LONG,    // context menu
     UI_IN_BACK,           // tilt up / back button
@@ -43,7 +44,9 @@ typedef struct {
 
 // Create all UI state on the given display. The model must outlive the UI.
 void ui_init(lv_display_t *disp, const ui_model_t *model);
-// Feed one input event. Returns true if the UI consumed it.
+// Feed one input event. Returns false when the input was ignored: HOLD blocked it (or the
+// UI is not initialised). Such an input is not user activity: the platform must not let it
+// delay the auto power-off. Every other input returns true, handled or not.
 bool ui_input(const ui_input_t *in);
 // Deliver an event from the core/platform (see core/events.h).
 void ui_on_event(const core_event_t *ev);
@@ -56,7 +59,8 @@ void ui_screen_wake(void);
 void ui_apply_settings(void);
 
 // Test/simulator hooks: open a screen by name ("home", "now_playing", "artists",
-// "settings", "bluetooth", "queue", ...). Returns false if unknown.
+// "settings", "bluetooth", "queue", ...; "boot" replays the start-up screens). Returns
+// false if unknown.
 bool ui_debug_open(const char *screen_name);
 
 #ifdef __cplusplus

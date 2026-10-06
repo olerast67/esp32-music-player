@@ -10,7 +10,7 @@
 #include "lib_priv.h"
 
 #define LIB_MAGIC 0x42444C50u  // "PLDB"
-#define LIB_VERSION 1
+#define LIB_VERSION 2          // 2: generation-tagged file names, commit sequence in info
 #define LIB_HDR_SIZE 32
 #define LIB_BLOCK 4096u        // cache block and CRC block (payload bytes)
 #define LIB_CACHE_BLOCKS 32    // 128 KiB block cache
@@ -53,6 +53,7 @@ _Static_assert(sizeof(db_hdr_t) == LIB_HDR_SIZE, "header size");
 // Track record in tracks.bin (fixed size, little-endian host layout: the index is
 // rebuilt when the format version changes, never shared between architectures).
 #define REC_F_BOOK_HINT 0x01  // tags or folder say "audiobook"
+#define REC_F_RETRY 0x02      // tags were not readable (I/O error): the next scan parses the file again
 typedef struct {
     uint32_t dir, name, title, artist, composer;  // strings.bin payload offsets (0 = "")
     uint32_t album;                               // album build id (-> album_map)
@@ -117,7 +118,8 @@ typedef struct {
     uint32_t flags;                   // bit 0: articles ignored when sorting
     uint32_t root_hash;
     uint32_t crc_blocks[3];           // block count of tracks/strings/files (CRC tables follow)
-    uint32_t reserved[4];
+    uint32_t seq;                     // commit sequence: the highest complete one is the index
+    uint32_t reserved[3];
 } db_info_t;
 
 // ------------------------------------------------------------ block cache ----
@@ -136,9 +138,10 @@ typedef struct {
     collate_opts_t sort_opts;  // options the views were sorted with (letters must agree)
     uint32_t generation;
     db_info_t info;
-    FILE *f[3];            // tracks, strings, files
+    FILE *f[3];            // tracks, strings, files: opened on the first cache miss
     uint32_t *block_crc[3];
     uint32_t *files_fence; // first hash of each files.bin block
+    db_file_ent_t *files_mem;  // files.bin in RAM while a scan looks up every file (or NULL)
     void *info_buf;
     void *ent_buf;
     db_artist_t *artists;
@@ -158,31 +161,49 @@ typedef struct {
 } db_pos_t;
 
 struct library {
-    core_mutex_t *mutex;
+    core_mutex_t *mutex;      // snapshot, cache, id map, positions table
+    core_mutex_t *save_mutex; // positions.bin writes (taken without mutex held)
     char root[CORE_PATH_MAX];
     char db_dir[CORE_PATH_MAX];
     collate_opts_t opts;
     lib_throttle_cb_t throttle;
     void *throttle_user;
     volatile bool scanning;
+    volatile uint32_t pub_gen;  // snap.generation, readable without the lock
     db_snap_t snap;
     cache_slot_t cache[LIB_CACHE_BLOCKS];
     uint8_t *cache_mem;
     uint32_t cache_clock;
+    // Track ids of the previous snapshot -> ids of the current one (LIB_ID_NONE: gone).
+    uint32_t *idmap;
+    uint32_t idmap_n, idmap_gen;
+    bool idmap_valid;         // false: the previous ids cannot be translated (no map)
     db_pos_t *pos;
     uint32_t pos_count, pos_stamp;
+    uint32_t pos_version, pos_saved;  // edits of pos[] / the edit last written to the card
 };
 
 // ------------------------------------------------------ shared internals ----
-int lib_db_path(const library_t *lib, bool tmp, int file, char *out, size_t cap);
+// Files of one snapshot carry its generation in their names ("tracks-0a1b2c3d.bin"), so a
+// scan writes the next snapshot next to the loaded one and the swap renames nothing:
+// info-<gen>.bin, written last, commits it (the complete info with the highest seq wins).
+int lib_db_path(const library_t *lib, uint32_t gen, int file, char *out, size_t cap);
 // Validate a header read from a file of the given kind (generation 0 = any).
 bool lib_hdr_ok(const db_hdr_t *h, int kind, uint32_t generation);
 // Read helpers on the loaded snapshot (caller holds the lock).
 int lib_read_rec(library_t *lib, uint32_t id, db_rec_t *out);
 int lib_read_str(library_t *lib, uint32_t off, char *dst, size_t cap);
 uint32_t lib_find_path_locked(library_t *lib, const char *path, db_rec_t *rec_out);
-// Build a fresh index into <db_dir>/tmp and swap it in (lib_scan.c).
+// Loads files.bin of the snapshot into RAM for the lookups of a scan (and closes its
+// handle), or frees that copy (load = false). Caller holds the lock.
+void lib_files_mem(library_t *lib, bool load);
+// Build a fresh index of a new generation and swap it in (lib_scan.c).
 int lib_scan_run(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user);
-// Swap support (library.c): replace the loaded snapshot with the files in tmp.
-int lib_commit_tmp(library_t *lib);
-void lib_remove_tmp(const library_t *lib);
+// Swap support (library.c). lib_commit() loads the complete snapshot `gen` (outside the
+// lock), swaps it in under the lock, takes over idmap (ids of the old snapshot -> new ids;
+// n = track count of the old snapshot, idmap NULL when it could not be built) and deletes
+// the old files. On failure the old snapshot stays and idmap is freed.
+int lib_commit(library_t *lib, uint32_t gen, uint32_t seq, uint32_t *idmap, uint32_t n);
+// Deletes the files of every generation but keep (and of the old fixed-name layout).
+void lib_remove_other_gens(const library_t *lib, uint32_t keep);
+void lib_remove_gen(const library_t *lib, uint32_t gen);

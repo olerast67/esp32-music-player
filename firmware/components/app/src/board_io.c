@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Board outputs and Pro specifics: SD card power, the USB card-reader mux, the DAC RESET line
-// on the I/O expander, the flash-voltage eFuse needed for SDMMC 4-bit, and the USB card
-// reader mode.
+// on the I/O expander, the flash-voltage eFuse needed for SDMMC 4-bit, the USB card reader
+// mode, and the outputs for deep sleep (card supply off, DAC in reset).
 //
 // eFuse (Pro): GPIO12 is SD D2 in 4-bit mode and the MTDI strapping pin that picks the flash
 // voltage at reset. The card's pull-up on D2 can select 1.8 V, and the 3.3 V flash of the
@@ -46,6 +46,7 @@ static struct {
 
 static void gpio_out(int pin, bool level) {
     if (pin < 0) return;
+    gpio_hold_dis((gpio_num_t)pin);  // held through the last deep sleep (board_io_prepare_sleep)
     gpio_config_t io = {.pin_bit_mask = 1ULL << pin, .mode = GPIO_MODE_OUTPUT};
     gpio_set_level((gpio_num_t)pin, level ? 1 : 0);
     gpio_config(&io);
@@ -115,6 +116,52 @@ void board_io_dac_reset(bool assert, void *user) {
 }
 
 bool board_io_has_card_mux(void) { return B.b && (B.b->sd.mux_sel >= 0 || B.b->sd.mux_exp_bit >= 0); }
+
+// Input without pulls: the pin neither drives nor pulls the line.
+static void float_pin(int pin) {
+    if (pin < 0) return;
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+}
+
+void board_io_prepare_sleep(void) {
+    const board_config_t *b = B.b;
+    if (!b) return;
+    // DAC held in reset (the wired sink muted and stopped it before): its supply current
+    // drops to the reset level. A GPIO keeps its level through deep sleep only when held.
+    if (b->audio.dac_reset >= 0 || b->audio.dac_reset_exp_bit >= 0) {
+        drive(b->audio.dac_reset, b->audio.dac_reset_exp_bit, false, "DAC reset");
+        if (b->audio.dac_reset >= 0) gpio_hold_en((gpio_num_t)b->audio.dac_reset);
+    }
+    if (storage_state() == STORAGE_USB) {
+        // A PC may be writing to the card: neither take it away nor cut its supply.
+        ESP_LOGW(TAG, "card stays with the USB card reader and powered while the player is off");
+        return;
+    }
+    // Card mux to the ESP32 side: a defined level for the time the player is off.
+    if (board_io_has_card_mux()) {
+        drive(b->sd.mux_sel, b->sd.mux_exp_bit, !b->sd.mux_usb_level, "SD mux");
+        if (b->sd.mux_sel >= 0) gpio_hold_en((gpio_num_t)b->sd.mux_sel);
+    }
+    if (b->sd.power_en < 0 && b->sd.power_exp_bit < 0) return;  // Lite: the card stays powered
+    // Card supply off. Its bus pins float first: a driven line or the SDMMC internal pull-ups
+    // would feed the unpowered card through its I/O protection diodes. (The board's own
+    // pull-ups belong on the switched card supply.) The pins are the SDMMC slot 1 pins on
+    // Pro; GPIO12 among them is the flash-voltage strap and must not be pulled up anyway.
+    if (b->sd.mode == BOARD_SD_SDMMC_4BIT) {
+        const int8_t pins[] = {b->sd.clk, b->sd.cmd, b->sd.d0, b->sd.d1, b->sd.d2, b->sd.d3};
+        for (size_t i = 0; i < sizeof pins / sizeof pins[0]; i++) float_pin(pins[i]);
+    }
+    drive(b->sd.power_en, b->sd.power_exp_bit, !b->sd.power_on_level, "SD power");
+    if (b->sd.power_en >= 0) gpio_hold_en((gpio_num_t)b->sd.power_en);
+    ESP_LOGI(TAG, "card power off, DAC in reset");
+}
 
 void board_io_card_to_usb(bool usb) {
     if (!board_io_has_card_mux()) return;

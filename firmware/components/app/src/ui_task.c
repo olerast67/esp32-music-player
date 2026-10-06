@@ -8,7 +8,8 @@
 //   - headphones pulled out in wired mode -> pause;
 //   - the player's state changes -> save its state (pause/stop) via the service task;
 //   - auto power-off after settings.auto_off_min without playback or key presses (not while
-//     the card is with the USB reader or a Wi-Fi client is connected);
+//     the card is with the USB reader, a client is on our access point, or the web
+//     interface was used in the last 2 minutes: station mode has no client count);
 //   - battery below 3 % or 3.40 V (three readings) -> low battery screen, save, power off
 //     (the UI itself warns at 10 %).
 // Without a display the task still runs these rules and maps the keys to the player.
@@ -121,13 +122,19 @@ static void policies(uint32_t now) {
         return;
     }
 
-    bool hold_off = storage_state() == STORAGE_USB;
-    if (!hold_off && mode_current() == OUTPUT_MODE_WIFI) {
+    app_autooff_hold_t h = {
+        .usb_reader = storage_state() == STORAGE_USB,
+        .wifi_mode = mode_current() == OUTPUT_MODE_WIFI,
+        .web_idle_ms = UINT32_MAX,
+    };
+    if (h.wifi_mode) {
         wifi_status_t w;
         net_status(&w);
-        hold_off = w.clients > 0 || w.state == WIFI_STATE_STARTING;
+        h.wifi_clients = w.clients;
+        h.wifi_starting = w.state == WIFI_STATE_STARTING;
+        h.web_idle_ms = net_idle_ms();  // station mode: the requests are the only sign of use
     }
-    if (hold_off) app_autooff_activity(&T.autooff, now);
+    if (app_autooff_hold(&h)) app_autooff_activity(&T.autooff, now);
     if (app_autooff_due(&T.autooff, now, s->auto_off_min)) {
         ESP_LOGI(TAG, "no playback for %u min: auto power off", (unsigned)s->auto_off_min);
         do_power_off(false);

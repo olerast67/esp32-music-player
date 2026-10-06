@@ -3,11 +3,17 @@
 // added and audiobooks. Rows come straight from the index (library_view_item) for the
 // visible window only. Sorted views support jump-to-letter (Prev/Next and fast
 // rotation shows the big letter).
+//
+// Ids are valid for one library snapshot. A screen keeps the path of one track of its
+// parent (artist, album, genre) and finds the parent again through it after a scan or a
+// card change; covered screens re-read their counts before they are shown again.
 #include <stdlib.h>
 
 #include "ui_priv.h"
 
 #define ALBUM_SUM_MAX 400  // tracks summed for the album header (duration)
+#define RESELECT_SCAN 256   // rows compared to find the selected title again after a rescan
+#define NAME_SCAN_MAX 5000  // artists or genres compared by name when the anchor track is gone
 
 enum { HDR_NONE = 0, HDR_PLAY_ALL, HDR_SHUFFLE, HDR_ARTIST_TRACKS, HDR_CONTINUE };
 
@@ -22,6 +28,15 @@ typedef struct {
     lib_id_t resume_track;   // book: track with the latest saved position
     uint32_t resume_index;
     uint32_t resume_pos_ms;
+    // Survival across library snapshots.
+    uint32_t gen;                   // library generation of a.parent and the counts
+    bool stale;                     // counts must be re-read before the list is used
+    bool gone;                      // the parent no longer exists: the screen is removed
+    char anchor[CORE_PATH_MAX];     // a track of the parent (views with a parent)
+    bool sel_valid;                 // sel_title/sel_letter describe the selected data row
+    uint8_t sel_hdr;                // selected header row kind (HDR_NONE: a data row)
+    uint32_t sel_letter;
+    char sel_title[TAG_TEXT_MAX];
     ui_title_t title;
     ui_list_t list;
     lv_obj_t *empty;
@@ -78,17 +93,37 @@ void ui_enqueue_ids(const lib_id_t *ids, uint32_t n, bool play_next) {
     ui_toast(tr(play_next ? TR_WILL_PLAY_NEXT : TR_ADDED_TO_QUEUE));
 }
 
-static lib_id_t *view_ids(lib_view_t view, lib_id_t parent, uint32_t *n_out) {
+// Track ids of a track view, at most PLAYER_QUEUE_MAX. A longer view gives the window
+// around center (*first_out = the view index of ids[0]), or with sample a random pick
+// over the whole view. The whole view is read first (4 bytes per track, PSRAM).
+static lib_id_t *view_ids(lib_view_t view, lib_id_t parent, uint32_t center, bool sample, uint32_t *n_out,
+                          uint32_t *first_out) {
     *n_out = 0;
+    if (first_out) *first_out = 0;
     library_t *lib = ui_library();
     if (!lib) return NULL;
     uint32_t total = library_view_count(lib, view, parent);  // callers pass track views only
     if (total == 0) return NULL;
-    if (total > PLAYER_QUEUE_MAX) total = PLAYER_QUEUE_MAX;
-    lib_id_t *ids = core_malloc(total * sizeof(lib_id_t));
+    uint32_t cap = total;
+    lib_id_t *ids = core_malloc(cap * sizeof(lib_id_t));
+    if (!ids && total > PLAYER_QUEUE_MAX) {  // no room for the whole view: its head only
+        cap = PLAYER_QUEUE_MAX;
+        ids = core_malloc(cap * sizeof(lib_id_t));
+    }
     if (!ids) return NULL;
-    uint32_t got = library_view_track_ids(lib, view, parent, ids, total);
-    *n_out = got < total ? got : total;
+    uint32_t got = library_view_track_ids(lib, view, parent, ids, cap);
+    uint32_t n = got < cap ? got : cap;
+    if (n > PLAYER_QUEUE_MAX) {
+        if (sample) {
+            ui_sample_ids(ids, n, PLAYER_QUEUE_MAX, (ui_now() * 2654435761u) ^ center);
+        } else {
+            uint32_t first = ui_window_start(n, center, PLAYER_QUEUE_MAX);
+            memmove(ids, ids + first, PLAYER_QUEUE_MAX * sizeof(lib_id_t));
+            if (first_out) *first_out = first;
+        }
+        n = PLAYER_QUEUE_MAX;
+    }
+    *n_out = n;
     return ids;
 }
 
@@ -100,6 +135,7 @@ enum { ACT_PLAY = 1, ACT_NEXT, ACT_QUEUE, ACT_PLAYLIST, ACT_ARTIST, ACT_ALBUM, A
 static struct {
     lib_view_t view;
     lib_id_t parent, track, artist, album;
+    uint32_t gen;  // library generation of these ids
     char artist_name[TAG_TEXT_MAX];
 } s_ctx;
 
@@ -129,6 +165,11 @@ static void open_album_of_track(lib_id_t track) {
 static void ctx_cb(void *user, int id, ui_sheet_item_t *item) {
     (void)user;
     (void)item;
+    if (s_ctx.gen != ui_library_gen()) {
+        // A scan finished while the sheet was open: its ids now name other music.
+        ui_toast(tr(TR_SCAN_DONE));
+        return;
+    }
     uint32_t n = 0;
     lib_id_t *ids = NULL;
     lib_id_t single = s_ctx.track;
@@ -137,7 +178,7 @@ static void ctx_cb(void *user, int id, ui_sheet_item_t *item) {
             ids = &single;
             n = 1;
         } else {
-            ids = view_ids(s_ctx.view, s_ctx.parent, &n);
+            ids = view_ids(s_ctx.view, s_ctx.parent, 0, id == ACT_SHUFFLE, &n, NULL);
         }
     }
     switch (id) {
@@ -176,6 +217,7 @@ void ui_track_actions_sheet(const char *title, lib_view_t view, lib_id_t parent,
     s_ctx.track = single_track;
     s_ctx.artist = artist_id;
     s_ctx.album = album_id;
+    s_ctx.gen = ui_library_gen();
     core_strlcpy(s_ctx.artist_name, artist_name ? artist_name : "", sizeof s_ctx.artist_name);
     ui_sheet_item_t items[7];
     memset(items, 0, sizeof items);
@@ -259,6 +301,120 @@ static void recount(lib_st_t *st) {
         find_resume(st);
     }
     compute_header(st);
+}
+
+// ---------------------------------------------------------------------------
+// Library snapshots: parents by path, selection by title
+// ---------------------------------------------------------------------------
+static bool view_has_parent(lib_view_t v) {
+    return v == LIB_VIEW_ARTIST_ALBUMS || v == LIB_VIEW_ALBUM_TRACKS || v == LIB_VIEW_ARTIST_TRACKS ||
+           v == LIB_VIEW_GENRE_ALBUMS;
+}
+
+// Remember the selected row by what it shows: its index and id change with the snapshot.
+static void remember_sel(lib_st_t *st) {
+    st->sel_valid = false;
+    st->sel_hdr = st->list.sel < st->header ? st->hdr[st->list.sel] : HDR_NONE;
+    lib_item_t it;
+    if (st->sel_hdr != HDR_NONE || !get_item(st, st->list.sel - st->header, &it)) return;
+    core_strlcpy(st->sel_title, it.title, sizeof st->sel_title);
+    st->sel_letter = it.sort_letter;
+    st->sel_valid = true;
+}
+
+// After a recount: select the remembered row again (same header kind, or the same title
+// near its letter), else stay at the same data position.
+static void reselect(lib_st_t *st, uint32_t old_data_index) {
+    if (st->sel_hdr != HDR_NONE) {
+        st->list.sel = 0;
+        for (uint32_t i = 0; i < st->header; i++)
+            if (st->hdr[i] == st->sel_hdr) st->list.sel = i;
+        return;
+    }
+    library_t *lib = ui_library();
+    if (st->sel_valid && lib && st->data_count) {
+        uint32_t from = st->letters ? library_view_find_letter(lib, st->a.view, st->a.parent, st->sel_letter) : 0;
+        uint32_t to = from + RESELECT_SCAN < st->data_count ? from + RESELECT_SCAN : st->data_count;
+        for (uint32_t i = from; i < to; i++) {
+            lib_item_t it;
+            if (!get_item(st, i, &it)) continue;
+            if (st->letters && it.sort_letter != st->sel_letter) break;
+            if (strcmp(it.title, st->sel_title) == 0) {
+                st->list.sel = st->header + i;
+                return;
+            }
+        }
+    }
+    if (old_data_index != UINT32_MAX) st->list.sel = st->header + old_data_index;  // clamped by the list
+}
+
+// Path of one track of the parent: paths survive a rescan, ids do not.
+static void capture_anchor(lib_st_t *st) {
+    st->anchor[0] = '\0';
+    library_t *lib = ui_library();
+    if (!lib || !view_has_parent(st->a.view) || st->a.parent == LIB_ID_NONE) return;
+    lib_track_t *t = core_malloc(sizeof *t);
+    if (!t) return;
+    lib_item_t it;
+    if (st->a.view == LIB_VIEW_GENRE_ALBUMS) {
+        // A track with this genre from the first album of the list (albums may mix genres);
+        // only its first tracks are tried.
+        if (library_view_item(lib, LIB_VIEW_GENRE_ALBUMS, st->a.parent, 0, &it) == CORE_OK) {
+            lib_id_t album = it.id;
+            for (uint32_t i = 0; i < 64; i++) {
+                if (library_view_item(lib, LIB_VIEW_ALBUM_TRACKS, album, i, &it) != CORE_OK) break;
+                if (library_get_track(lib, it.id, t) == CORE_OK && t->genre_id == st->a.parent) {
+                    core_strlcpy(st->anchor, t->path, sizeof st->anchor);
+                    break;
+                }
+            }
+        }
+    } else {
+        lib_view_t tv = st->a.view == LIB_VIEW_ALBUM_TRACKS ? LIB_VIEW_ALBUM_TRACKS : LIB_VIEW_ARTIST_TRACKS;
+        if (library_view_item(lib, tv, st->a.parent, 0, &it) == CORE_OK && library_get_track(lib, it.id, t) == CORE_OK)
+            core_strlcpy(st->anchor, t->path, sizeof st->anchor);
+    }
+    core_free(t);
+}
+
+// The parent id in the current snapshot, LIB_ID_NONE when it is gone.
+static lib_id_t resolve_parent(lib_st_t *st, library_t *lib) {
+    lib_id_t parent = LIB_ID_NONE;
+    lib_id_t tid = st->anchor[0] ? library_find_path(lib, st->anchor) : LIB_ID_NONE;
+    lib_track_t *t = tid != LIB_ID_NONE ? core_malloc(sizeof *t) : NULL;
+    if (t && library_get_track(lib, tid, t) == CORE_OK) {
+        if (st->a.view == LIB_VIEW_ALBUM_TRACKS)
+            parent = t->album_id;
+        else if (st->a.view == LIB_VIEW_GENRE_ALBUMS)
+            parent = t->genre_id;
+        else
+            parent = t->artist_id;
+    }
+    core_free(t);
+    if (parent != LIB_ID_NONE && library_view_count(lib, st->a.view, parent) > 0) return parent;
+    // The anchor track is gone. Artist and genre names are unique: find the name again.
+    if (st->a.view == LIB_VIEW_ALBUM_TRACKS) return LIB_ID_NONE;
+    bool genre = st->a.view == LIB_VIEW_GENRE_ALBUMS;
+    lib_view_t list = genre ? LIB_VIEW_GENRES : LIB_VIEW_ARTISTS;
+    const char *unknown = tr(genre ? TR_UNKNOWN_GENRE : TR_UNKNOWN_ARTIST);
+    uint32_t n = library_view_count(lib, list, LIB_ID_NONE);
+    if (n > NAME_SCAN_MAX) n = NAME_SCAN_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        lib_item_t it;
+        if (library_view_item(lib, list, LIB_ID_NONE, i, &it) != CORE_OK) continue;
+        if (strcmp(it.title[0] ? it.title : unknown, st->a.title) == 0) return it.id;
+    }
+    return LIB_ID_NONE;
+}
+
+// Re-read the counts (after a new snapshot) and keep the selection on the same row.
+static void refresh_counts(lib_st_t *st) {
+    uint32_t old_data_index = st->list.sel >= st->header ? st->list.sel - st->header : UINT32_MAX;
+    recount(st);
+    st->stale = false;
+    st->list.count = st->header + st->data_count;
+    reselect(st, old_data_index);
+    remember_sel(st);
 }
 
 static void header_row(lib_st_t *st, uint8_t kind, ui_row_t *row) {
@@ -396,6 +552,8 @@ static void lib_open(ui_screen_t *s, const void *arg) {
     lib_st_t *st = s->st;
     st->a = *(const ui_lib_arg_t *)arg;
     st->letters = view_sorted(st->a.view);
+    st->gen = ui_library_gen();
+    capture_anchor(st);
     recount(st);
     st->icons = st->header > 0;
     ui_list_init(&st->list, lib_fill, st, UI_ROWS, st->icons);
@@ -411,6 +569,7 @@ static void lib_open(ui_screen_t *s, const void *arg) {
             }
         }
     }
+    remember_sel(st);
 }
 
 static void update_title_count(lib_st_t *st) {
@@ -419,19 +578,31 @@ static void update_title_count(lib_st_t *st) {
     ui_title_set_right(&st->title, buf);
 }
 
+// Hint under "Empty": why this view has nothing in it.
+static const char *empty_hint(const lib_st_t *st, library_t *lib) {
+    if (ui_scanning()) return tr(TR_NO_LIBRARY_HINT);
+    if (st->a.view == LIB_VIEW_AUDIOBOOKS) return tr(TR_AUDIOBOOKS_EMPTY_HINT);
+    if (library_track_count(lib) == 0) return tr(TR_LIBRARY_EMPTY_HINT);
+    return NULL;  // there is music, this list just has none
+}
+
 static void lib_build(ui_screen_t *s, lv_obj_t *root) {
     lib_st_t *st = s->st;
+    library_t *lib = ui_library();
+    if (st->stale && lib) refresh_counts(st);  // covered while a scan finished
+    st->list.count = st->header + st->data_count;
     ui_title_build(&st->title, root, st->a.title);
     update_title_count(st);
     st->empty = NULL;
-    if (!ui_library()) {
+    if (!lib) {
         st->empty = ui_empty_build(root, UI_TITLE_H, UI_CONTENT_H - UI_TITLE_H, ICON_SD_CARD, tr(TR_NO_LIBRARY),
                                    tr(TR_NO_LIBRARY_HINT));
         return;
     }
     if (st->data_count == 0) {
-        st->empty = ui_empty_build(root, UI_TITLE_H, UI_CONTENT_H - UI_TITLE_H, ICON_MUSIC, tr(TR_EMPTY),
-                                   ui_scanning() ? tr(TR_NO_LIBRARY_HINT) : tr(TR_LIBRARY_EMPTY_HINT));
+        st->empty = ui_empty_build(root, UI_TITLE_H, UI_CONTENT_H - UI_TITLE_H,
+                                   st->a.view == LIB_VIEW_AUDIOBOOKS ? ICON_BOOK : ICON_MUSIC, tr(TR_EMPTY),
+                                   empty_hint(st, lib));
         return;
     }
     ui_list_build(&st->list, root, 0, UI_TITLE_H, UI_WIDTH);
@@ -444,11 +615,11 @@ static void lib_unbuild(ui_screen_t *s) {
 }
 
 static void play_from(lib_st_t *st, uint32_t data_index, bool shuffle) {
-    uint32_t n = 0;
-    lib_id_t *ids = view_ids(st->a.view, st->a.parent, &n);
+    uint32_t n = 0, first = 0;
+    lib_id_t *ids = view_ids(st->a.view, st->a.parent, data_index, shuffle, &n, &first);
     if (!ids) return;
-    if (shuffle) data_index = n ? (ui_now() * 2654435761u) % n : 0;
-    ui_play_ids(ids, n, data_index, shuffle);
+    uint32_t start = shuffle ? (n ? (ui_now() * 2654435761u) % n : 0) : data_index - first;
+    ui_play_ids(ids, n, start, shuffle);
     core_free(ids);
 }
 
@@ -462,7 +633,7 @@ static void activate(lib_st_t *st) {
         case HDR_SHUFFLE:
             if (st->a.view == LIB_VIEW_ARTIST_ALBUMS) {
                 uint32_t n = 0;
-                lib_id_t *ids = view_ids(LIB_VIEW_ARTIST_TRACKS, st->a.parent, &n);
+                lib_id_t *ids = view_ids(LIB_VIEW_ARTIST_TRACKS, st->a.parent, 0, true, &n, NULL);
                 if (ids) ui_play_ids(ids, n, n ? (ui_now() * 2654435761u) % n : 0, true);
                 core_free(ids);
             } else {
@@ -564,7 +735,7 @@ static bool lib_input(ui_screen_t *s, const ui_input_t *in) {
     if (st->list.count == 0 || !st->list.built) return false;
     switch (in->type) {
     case UI_IN_ROTATE:
-        ui_list_rotate(&st->list, in->steps);
+        if (ui_list_rotate(&st->list, in->steps)) remember_sel(st);
         if (st->letters && (in->steps >= UI_FAST_STEPS || in->steps <= -UI_FAST_STEPS)) {
             uint32_t letter = ui_list_selected_letter(&st->list);
             if (letter) overlay_letter(letter);
@@ -573,7 +744,8 @@ static bool lib_input(ui_screen_t *s, const ui_input_t *in) {
     case UI_IN_NEXT:
     case UI_IN_PREV:
         if (!st->letters) return false;
-        ui_list_letter_jump(&st->list, in->type == UI_IN_NEXT ? 1 : -1, lib_letter_find, lib_letter_at, st);
+        if (ui_list_letter_jump(&st->list, in->type == UI_IN_NEXT ? 1 : -1, lib_letter_find, lib_letter_at, st))
+            remember_sel(st);
         return true;
     case UI_IN_SELECT:
         activate(st);
@@ -591,14 +763,23 @@ static void lib_event(ui_screen_t *s, const core_event_t *ev) {
     switch (ev->type) {
     case EV_SCAN_DONE:
     case EV_STORAGE: {
+        // ui_library_revalidate() has found the parent again and marked the counts stale.
         uint32_t old = st->header + st->data_count;
-        recount(st);
-        if (st->header + st->data_count != old || !st->list.built) {
+        bool had_list = st->list.built;
+        library_t *lib = ui_library();
+        if (st->stale) {
+            if (lib)
+                refresh_counts(st);
+            else
+                st->data_count = st->header = 0;  // card gone: the "no library" state
+        }
+        if (st->header + st->data_count != old || !had_list || !lib) {
             // Structure changed: rebuild through the stack so the empty state updates.
             st->list.count = st->header + st->data_count;
             ui_rebuild_visible();
             return;
         }
+        update_title_count(st);
         ui_list_refresh(&st->list);
         break;
     }
@@ -621,6 +802,33 @@ const ui_screen_ops_t scr_library_ops = {
     .input = lib_input,
     .event = lib_event,
 };
+
+static void revalidate_one(ui_screen_t *s, void *user) {
+    (void)user;
+    if (s->ops != &scr_library_ops) return;
+    lib_st_t *st = s->st;
+    if (st->gen == ui_library_gen()) return;
+    st->stale = true;
+    library_t *lib = ui_library();
+    if (!lib) return;  // no card: the parent is looked up when a library is back
+    st->gen = ui_library_gen();
+    if (!view_has_parent(st->a.view)) return;
+    lib_id_t parent = resolve_parent(st, lib);
+    if (parent == LIB_ID_NONE)
+        st->gone = true;
+    else
+        st->a.parent = parent;
+}
+
+static bool is_gone(const ui_screen_t *s, const void *user) {
+    (void)user;
+    return s->ops == &scr_library_ops && ((const lib_st_t *)s->st)->gone;
+}
+
+void ui_library_revalidate(void) {
+    ui_each(revalidate_one, NULL);
+    if (ui_any(is_gone, NULL)) ui_remove_if(is_gone, NULL);
+}
 
 void ui_open_library(lib_view_t view, lib_id_t parent, const char *title, lib_id_t select_id) {
     ui_lib_arg_t a;

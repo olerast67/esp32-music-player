@@ -8,10 +8,18 @@
 //   player_meta.c    item -> path + metadata (library, tags, CUE titles)
 //   player_state.c   resume state (queue.m3u8, player.ini) and the scrobbler log
 //
+// Library ids: track ids belong to one snapshot of the library index (a rescan renumbers
+// them). The queue records the generation of its ids (pq_t.lib_gen); after a rescan the
+// audio thread translates them into a copy of items[] in slices and swaps it in, and every
+// reader that resolves an id outside the loop translates it first (player_lib_id()).
+//
 // Locking: p->mu protects the command ring, the queue and the status snapshot. Only
 // the audio thread (player_run_once) changes the queue, always under p->mu and only
-// for short edits. Decoding, file I/O and sink writes run without the lock. Events are
-// never posted while p->mu is held (the event sink may call back into the player).
+// for short edits. Edits that are O(n) on a long queue (remove, insert, shuffle) are
+// prepared by the commanding thread on a private copy (pq_prep_t, copied in slices) and
+// swapped in by the audio thread in O(1); only when the queue changed in between does the
+// audio thread edit in place. Decoding, file I/O and sink writes run without the lock.
+// Events are never posted while p->mu is held (the event sink may call back into the player).
 #pragma once
 
 #include <stdio.h>
@@ -41,6 +49,9 @@ extern "C" {
 #define PLAYER_FADE_MS 30000u          // sleep timer fade-out length
 #define PLAYER_FADE_FLOOR_DB (-60.0f)  // level reached at the end of the fade
 #define PLAYER_TAIL_FRAMES 512u        // zeros pushed through resampler/DSP to flush their delay
+#define PLAYER_REMAP_SLICE 512u        // queue entries whose library ids are translated per iteration
+// Samples in dec_buf / rs_buf for n frames: the DSP may append its delay line (DSP_DRAIN_MAX).
+#define PLAYER_BUF_SAMPLES(n) (((size_t)(n) + DSP_DRAIN_MAX) * AUDIO_MAX_CHANNELS)
 #define PLAYER_SCROBBLE_MAX 200u       // entries kept in RAM while the clock is not set
 #define PLAYER_SCROBBLE_LINE 448u
 #define PLAYER_CLOCK_VALID 1600000000  // unix time: the RTC is set (2020-09-13)
@@ -60,6 +71,8 @@ typedef struct {
     uint32_t start_ms, end_ms;
 } pq_item_t;
 
+typedef struct pq_prep pq_prep_t;
+
 // Items prepared by a command caller outside the lock. The queue takes the arrays over
 // (replace) or copies them (insert).
 typedef struct {
@@ -68,6 +81,9 @@ typedef struct {
     char *pool;
     uint32_t pool_len;
     uint32_t *order;        // play order (a permutation of 0..count-1), always allocated
+    uint32_t seed;          // PCMD_PLAY: seed of the shuffle already applied to order
+    uint32_t lib_gen;       // library generation of the track ids
+    pq_prep_t *prep;        // PCMD_ENQUEUE: the insert prepared on a copy of the queue, or NULL
 } pq_batch_t;
 
 typedef struct {
@@ -80,6 +96,7 @@ typedef struct {
     bool shuffled;
     uint32_t seed;          // seed of the current shuffle order
     uint32_t gen;           // changes on every edit of items or order
+    uint32_t lib_gen;       // library generation of the track ids in items[]
 } pq_t;
 
 // Builds a batch. keep_lib_paths = false drops the paths of library items (the library
@@ -101,12 +118,33 @@ void pq_free(pq_t *q);
 void pq_replace(pq_t *q, pq_batch_t *b, uint32_t start, bool shuffle, bool keep_order, uint32_t seed);
 // Insert after the current item (play_next) or append. Returns the number of entries
 // added (fewer than requested when the queue is full or memory runs out). The batch
-// stays owned by the caller.
+// stays owned by the caller; its ids must be of the queue's library generation (or the
+// queue empty).
 uint32_t pq_insert(pq_t *q, const pq_batch_t *b, bool play_next);
 void pq_remove(pq_t *q, uint32_t pos);
 void pq_clear(pq_t *q);
 // Shuffle on: current item first, the rest in a new random order. Off: original order.
 void pq_set_shuffle(pq_t *q, bool on, uint32_t seed);
+
+// A queue edit prepared by the commanding thread: the same edit applied to a copy of the
+// queue. Worth it from PQ_PREP_MIN entries (below, the in-place edit is cheap anyway).
+#define PQ_PREP_MIN 256u
+typedef enum { PQ_PREP_REMOVE = 1, PQ_PREP_INSERT, PQ_PREP_SHUFFLE } pq_prep_kind_t;
+struct pq_prep {
+    pq_t q;                 // the edited copy
+    uint32_t gen;           // generation of the live queue it was copied from
+    uint32_t cur;           // live q.cur at the copy
+    uint32_t pos;           // PQ_PREP_REMOVE: the removed position
+    uint32_t added;         // PQ_PREP_INSERT: entries added
+    bool play_next;         // PQ_PREP_INSERT: inserted after the current entry
+    uint8_t kind;
+};
+void pq_prep_free(pq_prep_t *pr);
+// Swaps the prepared copy in (the caller holds the player lock): O(1) plus the adjustment for
+// a current entry that moved meanwhile. Returns false when the live queue changed since the
+// copy (the caller then edits in place). *old receives the replaced queue: pq_free() it
+// after unlocking.
+bool pq_prep_apply(pq_t *q, pq_prep_t *pr, pq_t *old);
 const pq_item_t *pq_at(const pq_t *q, uint32_t pos);
 const char *pq_path(const pq_t *q, const pq_item_t *it);  // NULL if none
 void pq_get(const pq_t *q, uint32_t pos, queue_item_t *out);
@@ -120,7 +158,7 @@ typedef enum {
     PCMD_NONE = 0,
     PCMD_PLAY,            // ptr = batch, u = start, flag = shuffle
     PCMD_ENQUEUE,         // ptr = batch, flag = play_next
-    PCMD_REMOVE,          // u = index
+    PCMD_REMOVE,          // u = index, ptr = pq_prep_t or NULL
     PCMD_JUMP,            // u = index
     PCMD_CLEAR,
     PCMD_TOGGLE,
@@ -133,7 +171,7 @@ typedef enum {
     PCMD_SEEK_REL,        // i = delta ms
     PCMD_VOLUME,          // f = dB
     PCMD_VOLUME_STEP,     // i = steps
-    PCMD_SHUFFLE,         // flag
+    PCMD_SHUFFLE,         // flag, u = seed, ptr = pq_prep_t or NULL
     PCMD_REPEAT,          // u = mode
     PCMD_DSP,             // payload in p->dsp_pending
     PCMD_GAPLESS,         // flag
@@ -173,6 +211,7 @@ typedef struct {
     char album[TAG_TEXT_MAX];
     uint16_t year, track_no;
     lib_id_t track_id, album_id;
+    uint32_t lib_gen;       // library generation of track_id and album_id
     uint64_t cover_offset;
     uint32_t cover_size;
     uint32_t duration_ms;   // of the queue entry (CUE range or whole file), 0 if unknown
@@ -224,8 +263,16 @@ struct player {
     pq_t q;
     player_status_t st;
     uint32_t rng;                    // shuffle seeds
+    uint32_t prep_min;               // queues from this length get prepared edits (PQ_PREP_MIN)
 
     // ---- audio thread ----
+    // Translation of the queue's library ids after a rescan: items[] is copied and
+    // translated PLAYER_REMAP_SLICE entries per loop iteration, then swapped in.
+    struct {
+        pq_item_t *items;            // the translated copy (NULL: no translation running)
+        lib_id_t *ids;               // scratch for one slice
+        uint32_t at, count, qgen, from, to;
+    } remap;
     pcmd_t work[PLAYER_CMD_RING];
     player_state_t state;
     audio_sink_t *sink;
@@ -242,15 +289,16 @@ struct player {
 
     audio_format_t src_fmt;          // decoded format of cur
     bool upmix, dop;
+    uint8_t dop_last_marker;         // DoP marker of the last frame produced (0 after a flush)
     resampler_t *rs;
     uint32_t rs_in_rate, rs_out_rate;
     uint8_t rs_ch;
     dsp_t *dsp;
     dsp_config_t dsp_user;
     uint32_t chunk;
-    int32_t *dec_buf;                // chunk * 2 samples
-    int32_t *rs_buf;
-    uint32_t rs_cap;                 // frames
+    int32_t *dec_buf;                // PLAYER_BUF_SAMPLES(chunk)
+    int32_t *rs_buf;                 // PLAYER_BUF_SAMPLES(rs_cap)
+    uint32_t rs_cap;                 // frames the resampler may write
     const int32_t *pend;             // output not yet accepted by the sink
     uint32_t pend_frames;
 
@@ -259,6 +307,7 @@ struct player {
     uint64_t seg_w0;                 // w at the first frame of cur
     uint64_t seg_base;               // track frame (relative to the entry start) at seg_w0
     bool sw_pending;                 // previous entry still audible: status not switched yet
+    uint32_t prev_qpos, prev_qgen;   // queue position (and generation) of that previous entry
     uint64_t prev_w0, prev_base;
     uint32_t prev_rate_in;           // source rate of the previous entry
     uint32_t prev_duration_ms;
@@ -307,10 +356,15 @@ struct player {
 
 // player.c
 void player_status_lock_update_queue(player_t *p);  // queue_index/length in st (takes p->mu)
+// A library track id of generation gen, in the current library snapshot (unchanged when it
+// cannot be translated). Takes the library lock, not p->mu.
+lib_id_t player_lib_id(player_t *p, lib_id_t id, uint32_t gen);
+void player_cmd_free_payload(pcmd_t *c);           // batches, prepared edits, restore data
 void player_post_state(player_t *p);
 void player_post_volume(player_t *p);
 
 // player_meta.c
+// qi->track_id must be of the current library generation (queue_copy() translates it).
 int player_meta_open(player_t *p, ptrack_t *t, const pq_item_t *qi, const char *qpath, uint32_t qpos);
 void player_meta_cue_title(player_t *p, ptrack_t *t);
 bool player_meta_album_ctx(player_t *p, uint32_t qpos, const pmeta_t *m);
@@ -333,6 +387,8 @@ int player_engine_set_chunk(player_t *p, uint32_t frames);
 // ---------------------------------------------------------------- test hooks ----
 // Seed of the next shuffle (deterministic tests). Takes effect for later shuffles.
 void player_test_set_seed(player_t *p, uint32_t seed);
+// Queue length from which edits are prepared outside the audio thread (UINT32_MAX: never).
+void player_test_set_prep_min(player_t *p, uint32_t n);
 // Wall clock used for scrobble timestamps (default: time(NULL)).
 void player_test_set_wall_clock(player_t *p, int64_t (*fn)(void));
 

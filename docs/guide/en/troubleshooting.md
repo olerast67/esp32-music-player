@@ -8,7 +8,7 @@ Russian version: [../troubleshooting.md](../troubleshooting.md).
 
 | Log | Cause | What to do |
 |---|---|---|
-| `flash read err`, `invalid header` right after reset | IO12 is high at boot, the ESP32 selected 1.8 V flash | Remove the encoder switch pull-up (R1 on the KY-040) and make sure nothing else pulls IO12 up to 3.3 V |
+| `flash read err`, `invalid header` right after reset | IO12 is high at boot, the ESP32 selected 1.8 V flash | On Lite nothing connects to IO12. The encoder switch goes to P7 of the PCF8574 expander; remove any wire and pull-up from IO12 |
 | `Brownout detector was triggered` | The 3.3 V rail sags | See "Resets and brownouts" |
 | a message about chip revision below v3.0 | An old ESP32 or an ESP32-WROVER without the E | The firmware targets revision v3 (`CONFIG_ESP32_REV_MIN_3`); use an ESP32-WROVER-E board |
 | PSRAM errors, `spiram` | A board without PSRAM or with 1.8 V PSRAM | You need a WROVER-E module with 8 MB PSRAM; WROOM modules have none |
@@ -49,7 +49,7 @@ If your display module needed other values, post them in an issue with a link to
 
 ## Hiss and noise in the headphones
 
-- The PCM5102A with the TPA6132A2 on Lite has about 5.5 µV(A) of noise. On sensitive in-ear monitors this hiss is audible in quiet passages, and firmware cannot remove it. For such headphones the project is developing the IEM audio board with a CS43131.
+- The PCM5102A with the TPA6132A2 on Lite has about 5.5 µV(A) of noise. On sensitive in-ear monitors this hiss is audible in quiet passages, and firmware cannot remove it. For such headphones the project is developing the IEM audio board with a CS43131 for Pro; it does not connect to Lite.
 - Set the amplifier to its lowest gain of −6 dB and keep the player volume higher. The amplifier amplifies the DAC noise together with the signal, so a low gain gives less hiss.
 - A whine that changes with CPU load or while charging comes through the supply. Check whether it disappears without the USB cable. Route the amplifier and jack wires away from U1 and the charger module, and give the amplifier and DAC grounds their own wire to the common point.
 - A switching U1 may produce a whine. Try an LDO.
@@ -69,7 +69,7 @@ If your display module needed other values, post them in an issue with a link to
 1. Switch to Bluetooth mode: "Settings → Output mode → Bluetooth". Bluetooth is off in the other modes.
 2. Disconnect the headphones from your phone or turn off Bluetooth on the phone. Many headphones reconnect to the last device and do not show up in a search.
 3. Put the headphones into pairing mode as their manual describes, often a long press of the power button.
-4. If the headphones were paired before, select them in the list, long press, "Forget device", and pair again. After a full flash erase pairing has to be repeated as well.
+4. If the headphones were paired before, select them in the list, long press, "Forget device", and pair again. Do the same after every USB write of the firmware: the `-full.bin` image erases the pairing keys in the internal flash, while the headphone list on the card stays and the player tries to connect with the old keys. Wi-Fi and card updates keep the keys.
 5. For a test, bring the headphones closer: the case, the battery and a hand near the ESP32 antenna reduce the range.
 
 ## Bluetooth stutters or drops
@@ -93,10 +93,12 @@ If your display module needed other values, post them in an issue with a link to
 
 ## Buttons and encoder
 
-- One encoder click moves two rows: the encoder has 30 detents and 15 pulses per turn. Set `steps_per_detent = 2` in `board_lite.c`.
+- The list moves one row only every second encoder click: the encoder has 30 detents and 15 pulses per turn. Set `steps_per_detent = 2` in `board_lite.c`.
+- The encoder push does nothing: the SW wire goes to P7 of the PCF8574 expander. IO12 stays free on Lite.
 - The list scrolls the wrong way: "Settings → Controls → Wheel direction".
 - The encoder skips steps: check the pull-ups on CLK and DT (the KY-040 has them) and that the module's "+" pin gets 3.3 V.
 - Buttons on the expander do nothing: the module must be a PCF8574 at address 0x20. PCF8574A addresses start at 0x38.
+- A powered-off player does not start from a button: the expander INT goes to IO39, with a 10 kΩ resistor between IO39 and 3.3 V. `expander INT on GPIO39 stays low` in the log means INT is shorted to ground or the resistor is missing. The BOOT button and turning the encoder do not start the player.
 - The player is always locked: the HOLD switch connects P6 to ground in the "hold" position; check which way it is wired.
 
 ## Wi-Fi and the web interface

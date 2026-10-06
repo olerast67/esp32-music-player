@@ -83,6 +83,7 @@ bool lfs_exists(const char *path) {
 
 struct lfs_dir {
     DIR *d;
+    bool failed;
 };
 
 lfs_dir_t *lfs_opendir(const char *path) {
@@ -94,14 +95,19 @@ lfs_dir_t *lfs_opendir(const char *path) {
         return NULL;
     }
     ld->d = d;
+    ld->failed = false;
     return ld;
 }
 
 bool lfs_readdir(lfs_dir_t *ld, lfs_dirent_t *e) {
     if (!ld) return false;
     for (;;) {
+        errno = 0;
         struct dirent *de = readdir(ld->d);
-        if (!de) return false;
+        if (!de) {
+            ld->failed = errno != 0;  // NULL with errno set: an error, not the end
+            return false;
+        }
         if (de->d_name[0] == '.' && (de->d_name[1] == 0 || (de->d_name[1] == '.' && de->d_name[2] == 0))) continue;
         e->name = de->d_name;
         e->type = LFS_TYPE_UNKNOWN;
@@ -112,6 +118,8 @@ bool lfs_readdir(lfs_dir_t *ld, lfs_dirent_t *e) {
         return true;
     }
 }
+
+bool lfs_dir_failed(const lfs_dir_t *ld) { return ld && ld->failed; }
 
 void lfs_closedir(lfs_dir_t *ld) {
     if (!ld) return;
@@ -149,6 +157,16 @@ int lfs_mkdirs(const char *path) {
 
 int lfs_remove(const char *path) {
     if (remove(path) == 0) return CORE_OK;
+    return lfs_exists(path) ? CORE_EIO : CORE_OK;
+}
+
+int lfs_rmdir(const char *path) {
+#if defined(_WIN32)
+    int r = _rmdir(path);
+#else
+    int r = rmdir(path);
+#endif
+    if (r == 0) return CORE_OK;
     return lfs_exists(path) ? CORE_EIO : CORE_OK;
 }
 

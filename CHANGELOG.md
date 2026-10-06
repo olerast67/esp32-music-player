@@ -26,10 +26,10 @@ The first public version. The list below is the scope of 0.1.0; the firmware has
 - Wi-Fi mode with the player's own hotspot or a home network, `player.local` over mDNS, a web interface and a JSON API ([docs/WEB_API.md](docs/WEB_API.md)) for playback, files, library, equalizer, settings, scrobbles and system information.
 - Firmware update over Wi-Fi and from `/update/firmware.bin` on the card, with rollback when the new image fails its self-test.
 - Settings, library and queue stored on the memory card.
-- Boards: Lite (ESP32-DevKitC-VE with modules, 8 MB flash) and a draft pin map for Pro rev A (16 MB flash, CS43131 audio board).
+- Boards: Lite (ESP32-DevKitC-VE with modules, 8 MB flash; the buttons and the encoder push sit on a PCF8574 expander whose INT line also wakes the player) and a draft pin map for Pro rev A (16 MB flash, CS43131 audio board).
 - Host build of the core and UI with unit tests, AddressSanitizer and UBSan, a UI simulator that renders screenshots, and a mock of the web API.
 - Licensing: Apache-2.0 firmware, CERN-OHL-S-2.0 hardware, CC BY-SA 4.0 documentation, REUSE annotations and a scanner for forbidden licenses.
-- CI for host tests, firmware builds of both boards with an app size check, license checks and releases with merged images, app images and a browser flasher based on ESP Web Tools.
+- CI for host tests, firmware builds of both boards with an app size check, license checks and releases with merged images, app images, a file with the third-party notices and license texts, and a browser flasher based on ESP Web Tools. The firmware version comes from the git tag (`-DPLAYER_VERSION`), and the release tool checks it in every image.
 - Documentation: Lite wiring guide with diagram and BOM, flashing, building, usage, FAQ and troubleshooting guides.
 
 [0.1.0]: https://github.com/olerast67/esp32-music-player/releases/tag/v0.1.0

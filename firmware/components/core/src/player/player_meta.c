@@ -196,6 +196,7 @@ int player_meta_open(player_t *p, ptrack_t *t, const pq_item_t *qi, const char *
     pmeta_t *m = &t->meta;
     meta_clear(m);
     bool have_tags = false;
+    m->lib_gen = library_generation(p->cfg.library);
     if (qi->track_id != LIB_ID_NONE && p->cfg.library) {
         if (library_get_track(p->cfg.library, qi->track_id, &p->lt) == CORE_OK && p->lt.path[0]) {
             core_strlcpy(m->path, p->lt.path, sizeof m->path);
@@ -256,9 +257,11 @@ int player_meta_open(player_t *p, ptrack_t *t, const pq_item_t *qi, const char *
 // ------------------------------------------------------------------- album context ----
 // Album context for ReplayGain "auto": the queue plays in order (no shuffle) and the entry
 // before or after this one belongs to the same album (same library album, else same folder).
-static bool neighbour_same_album(player_t *p, const pq_item_t *it, const char *path, const pmeta_t *m) {
+static bool neighbour_same_album(player_t *p, const pq_item_t *it, uint32_t lib_gen, const char *path,
+                                 const pmeta_t *m) {
     if (it->track_id != LIB_ID_NONE && p->cfg.library) {
-        if (library_get_track(p->cfg.library, it->track_id, &p->lt) != CORE_OK) return false;
+        const lib_id_t id = player_lib_id(p, it->track_id, lib_gen);
+        if (library_get_track(p->cfg.library, id, &p->lt) != CORE_OK) return false;
         if (m->album_id != LIB_ID_NONE) return p->lt.album_id == m->album_id;
         return same_dir(p->lt.path, m->path);
     }
@@ -271,6 +274,7 @@ bool player_meta_album_ctx(player_t *p, uint32_t qpos, const pmeta_t *m) {
     char paths[2][CORE_PATH_MAX];
     bool has[2] = {false, false};
     core_mutex_lock(p->mu);
+    const uint32_t lib_gen = p->q.lib_gen;
     bool ordered = !p->q.shuffled && p->q.count > 1 && qpos < p->q.count;
     if (ordered) {
         for (int k = 0; k < 2; k++) {
@@ -285,7 +289,7 @@ bool player_meta_album_ctx(player_t *p, uint32_t qpos, const pmeta_t *m) {
     }
     core_mutex_unlock(p->mu);
     for (int k = 0; k < 2; k++) {
-        if (has[k] && neighbour_same_album(p, &nb[k], paths[k][0] ? paths[k] : NULL, m)) return true;
+        if (has[k] && neighbour_same_album(p, &nb[k], lib_gen, paths[k][0] ? paths[k] : NULL, m)) return true;
     }
     return false;
 }

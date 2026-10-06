@@ -10,7 +10,10 @@
 //
 // Latency: while the chain is active the limiter delay line always runs (about
 // 1 ms), whether the limiter currently computes gain or not. Switching the
-// limiter on or off therefore never shifts the audio in time.
+// limiter on or off therefore never shifts the audio in time. When the whole chain
+// goes to bypass, dsp_process_out() plays that delayed millisecond out first, so no
+// audio is lost (a gapless ReplayGain change, a volume step to 0 dB); going back to
+// active holds the last bypassed frame for the same millisecond.
 #include <math.h>
 #include <string.h>
 
@@ -42,6 +45,7 @@ struct dsp {
     bool configured;
     bool active;                     // false = bypass, samples untouched
     bool primed;                     // limiter delay line holds this stream's history
+    bool held;                       // the delay line holds processed audio not played yet
     bool fresh;                      // no audio since reset: gain changes jump instead of ramping
 
     // ReplayGain
@@ -440,6 +444,7 @@ static void reset_state(dsp_t *d) {
     memset(d->lim_delay, 0, sizeof d->lim_delay);
     memset(d->last_frame, 0, sizeof d->last_frame);
     d->primed = true;  // zeros are the right history for a new stream
+    d->held = false;
     d->fresh = true;
     d->gain_cur = d->gain_target;
     d->ramp_left = 0;
@@ -596,9 +601,11 @@ void dsp_process(dsp_t *d, int32_t *pcm, uint32_t frames) {
     if (!d || !pcm || frames == 0 || !d->configured) return;
     const uint32_t ch = d->ch;
     if (!d->active) {
-        // Bit-perfect path: only remember the last frame (for a click-free switch-on).
+        // Bit-perfect path: only remember the last frame (for a click-free switch-on). Audio
+        // still delayed in the limiter cannot be played here (no room): dsp_process_out() can.
         for (uint32_t c = 0; c < ch; c++) d->last_frame[c] = pcm[(size_t)(frames - 1) * ch + c];
         d->primed = false;
+        d->held = false;
         d->fresh = false;
         return;
     }
@@ -609,6 +616,44 @@ void dsp_process(dsp_t *d, int32_t *pcm, uint32_t frames) {
         pcm += (size_t)n * ch;
         frames -= n;
     }
+    d->held = true;
     d->fresh = false;
     if (d->ramp_left == 0) update_active(d);  // a finished ramp to unity may end in bypass
+}
+
+// Plays the delay line out after the chain went to bypass: silence pushes the pending
+// frames through the limiter (its gain keeps releasing) and the output stage (dither).
+// Writes lim_len - 1 frames to out.
+static uint32_t drain_delay(dsp_t *d, int32_t *out) {
+    const uint32_t n = d->lim_len - 1, ch = d->ch;
+    float *x = d->buf;  // DSP_CHUNK >= LIM_MAX frames
+    memset(x, 0, (size_t)n * ch * sizeof *x);
+    limiter_run(d, x, n);
+    output_run(d, x, out, n * ch);
+    limiter_idle_state(d);  // bypassed samples never pass the limiter
+    d->held = false;
+    return n;
+}
+
+uint32_t dsp_process_out(dsp_t *d, int32_t *pcm, uint32_t frames, uint32_t cap_frames) {
+    if (!d || !pcm || !d->configured) return frames;
+    const uint32_t ch = d->ch;
+    uint32_t total = 0;
+    if (!d->active && d->held) {
+        // Bypass since the last call: the delayed audio goes before this chunk.
+        const uint32_t n = d->lim_len - 1;
+        if (cap_frames >= frames + n) {
+            if (frames) memmove(pcm + (size_t)n * ch, pcm, (size_t)frames * ch * sizeof *pcm);
+            total = drain_delay(d, pcm);
+        }
+    }
+    dsp_process(d, pcm + (size_t)total * ch, frames);
+    total += frames;
+    if (!d->active && d->held) {
+        // The chain reached bypass inside this chunk: its tail follows right after it. Without
+        // room it stays held and goes before the next chunk.
+        const uint32_t n = d->lim_len - 1;
+        if (cap_frames >= total + n) total += drain_delay(d, pcm + (size_t)total * ch);
+    }
+    return total;
 }

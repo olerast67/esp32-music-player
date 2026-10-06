@@ -29,13 +29,13 @@ C = {
 
 # DevKitC-VE headers, top to bottom (Espressif ESP32-DevKitC V4 user guide, J2 and J3).
 PINS_LEFT = ["3V3", "EN", "IO36 (VP)", "IO39 (VN)", "IO34", "IO35", "IO32", "IO33", "IO25", "IO26", "IO27",
-             "IO14", "IO12", "GND", "IO13", "D2 (flash)", "D3 (flash)", "CMD (flash)", "5V"]
+             "IO14", "IO12 (keep free)", "GND", "IO13", "D2 (flash)", "D3 (flash)", "CMD (flash)", "5V"]
 PINS_RIGHT = ["GND", "IO23", "IO22", "TX (UART0)", "RX (UART0)", "IO21", "GND", "IO19", "IO18", "IO5",
               "IO17 (PSRAM)", "IO16 (PSRAM)", "IO4", "IO0 (BOOT = BACK)", "IO2", "IO15", "D1 (flash)",
               "D0 (flash)", "CLK (flash)"]
 USED_LEFT = {"3V3": "v33", "EN": "disp", "IO36 (VP)": "ctl", "IO39 (VN)": "ctl", "IO34": "enc", "IO35": "enc",
              "IO32": "disp", "IO33": "i2s", "IO25": "i2s", "IO26": "i2s", "IO27": "disp", "IO14": "sd",
-             "IO12": "enc", "GND": "gnd", "IO13": "sd"}
+             "GND": "gnd", "IO13": "sd"}
 USED_RIGHT = {"GND": "gnd", "IO23": "disp", "IO22": "i2c", "IO21": "i2c", "IO19": "sd", "IO18": "disp",
               "IO5": "disp", "IO4": "ctl", "IO0 (BOOT = BACK)": "btn", "IO15": "sd"}
 
@@ -294,15 +294,13 @@ def draw() -> str:
         s.pin(190, y, col)
         s.text(182, y + 4, name, 11, "end", "text", "bold")
         s.wire([(190, y), (236, y)], col, 2.2)
-    s.pin(170, 496, "ctl")
-    s.text(176, 488, "DET", 11, "start", "text", "bold")
-    s.wire([(BX0, py(3)), (170, py(3)), (170, 496)], "ctl")                # IO39 headphone detect
+    s.wire([(BX0, py(3)), (200, py(3))], "ctl")                            # IO39 expander INT
     s.text(240, py(3) - 6, "IO39", 11, "start", "ctl")
     s.dot(200, py(3), "ctl")
     s.resistor(200, py(3), 200, 350, "10k")
     s.tag(200, 350, "3V3", "v33", "up")
-    s.lines(40, 700, ["DET closes to GND with a plug in.", "No detect switch: keep the 10k",
-                      "pull-up, the input must not float."], 12, gap=15)
+    s.tag(200, py(3), "EXP INT", "ctl", "left")
+    s.lines(40, 700, ["Detect contact: free, Lite has", "no headphone detect."], 12, gap=15)
 
     # optional battery divider
     s.rect(430, 366, 210, 46, fill="#ffffff", stroke="ctl", dash=True)
@@ -312,20 +310,23 @@ def draw() -> str:
 
     # ---------------------------------------------------------------- encoder (left bottom)
     s.module(430, 770, 190, 150, "EC11 encoder, KY-040", "")
-    enc = [(800, "CLK", "IO34", 685, 4), (830, "DT", "IO35", 700, 5), (860, "SW", "IO12", 715, 12)]
+    enc = [(800, "CLK", "IO34", 685, 4), (830, "DT", "IO35", 700, 5)]
     for y, name, gpio, ch, row in enc:
         s.pin(620, y, "enc")
         s.text(612, y + 4, name, 12, "end", "text", "bold")
         s.wire([(BX0, py(row)), (ch, py(row)), (ch, y), (620, y)], "enc")
         s.text(630, y - 5, gpio, 11, "start", "enc")
+    s.pin(620, 860, "btn")
+    s.text(612, 864, "SW", 12, "end", "text", "bold")
+    s.tag(620, 860, "ENC SW", "btn", "right")
     s.pin(470, 920, "v33")
     s.pin(530, 920, "gnd")
     s.text(470, 912, "+", 12, "middle", "text", "bold")
     s.text(530, 912, "GND", 11, "middle", "text", "bold")
     s.tag(470, 920, "3V3", "v33", "down")
     s.gnd(530, 920)
-    s.lines(440, 812, ["+ to 3V3, never 5 V.", "Remove the SW pull-up", "(R1) if fitted: IO12", "must be low at boot."],
-            12, gap=15)
+    s.lines(440, 812, ["+ to 3V3, never 5 V.", "SW goes to PCF8574 P7.", "Keep IO12 unconnected:",
+                       "it sets flash voltage."], 12, gap=15)
 
     # ---------------------------------------------------------------- I2C: expander, gauge (right)
     s.module(1262, 326, 190, 304, "PCF8574 module", "I2C 0x20, A0-A2 to GND")
@@ -343,7 +344,9 @@ def draw() -> str:
     s.text(1360, 622, "GND", 11, "middle", "text", "bold")
     s.tag(1310, 630, "3V3", "v33", "down")
     s.gnd(1360, 630)
-    s.text(1410, 622, "INT: free", 11, "middle", "dim")
+    s.pin(1410, 630, "ctl")
+    s.text(1410, 622, "INT", 11, "middle", "text", "bold")
+    s.tag(1410, 630, "EXP INT", "ctl", "down")
 
     buttons = ["BACK", "PLAY", "PREV", "NEXT", "VOL+", "VOL−"]
     gnd_x = 1690
@@ -365,8 +368,12 @@ def draw() -> str:
     s.wire([(1600, y_hold), (gnd_x, y_hold)], "btn", 2)
     s.wire([(gnd_x, 420), (gnd_x, y_hold + 20)], "gnd", 2)
     s.gnd(gnd_x, y_hold + 20)
-    s.lines(1470, 610, ["6 push buttons 6×6 mm and a slide", "switch, each between Px and GND.",
-                        "HOLD on = contact closed."], 12, gap=15)
+    y_sel = 420 + 26 * 7
+    s.pin(1452, y_sel, "btn")
+    s.text(1442, y_sel + 4, "P7", 12, "end", "text", "bold")
+    s.tag(1452, y_sel, "ENC SW", "btn", "right")
+    s.lines(1470, 646, ["6 push buttons 6×6 mm, the encoder", "push (P7) and HOLD, each between",
+                        "Px and GND. HOLD on = closed."], 12, gap=15)
 
     s.module(1262, 680, 190, 130, "MAX17048 module", "fuel gauge, I2C 0x36")
     s.pin(1262, 740, "i2c")
@@ -458,7 +465,7 @@ def draw() -> str:
     s.gnd(716, yb + 50)
     s.tag(764, yb, "3V3", "v33", "right")
     s.lines(24, yb + 110, [
-        "Q1: P-MOSFET SOT-23 (AO3401, CJ2301). D1: Schottky 1 A (B5819W, SS14). R1: 100k gate pull-down.",
+        "Q1: P-MOSFET SOT-23 (AO3401, CJ2301). D1: Schottky 1 A, 1N5819 (DO-41). R1: 100k gate pull-down.",
         "With USB plugged in, Q1 is off and the player runs from USB through D1 while the charger sees only the cell.",
         "U1: buck-boost 3.3 V module (TPS63020 class, full battery range) or an LDO with at most 0.25 V dropout",
         "at 500 mA (AP2112K-3.3 class). Every 3V3 label is U1 output; all grounds are one net."], 12, gap=16)
@@ -471,9 +478,9 @@ def draw() -> str:
               ("sd", "microSD SPI (SPI2): IO14 SCK, IO13 MOSI, IO19 MISO, IO15 CS"),
               ("i2s", "I2S to the DAC: IO26 BCK, IO25 LCK, IO33 DIN"),
               ("i2c", "I2C: IO21 SDA, IO22 SCL (PCF8574 0x20, MAX17048 0x36)"),
-              ("enc", "encoder: IO34 CLK, IO35 DT, IO12 SW"),
-              ("btn", "buttons and HOLD on the PCF8574, BOOT button = BACK"),
-              ("ctl", "control: IO4 DAC mute, IO39 jack detect, IO36 battery ADC"),
+              ("enc", "encoder: IO34 CLK, IO35 DT (SW is a button on P7)"),
+              ("btn", "buttons, HOLD, encoder push on the PCF8574, BOOT = BACK"),
+              ("ctl", "control: IO4 DAC mute, IO39 expander INT, IO36 battery ADC"),
               ("audio", "analog audio: DAC to amplifier to jack"),
               ("v33", "3.3 V from U1"),
               ("vbat", "battery, BAT+ and VSYS"),
@@ -485,8 +492,9 @@ def draw() -> str:
     s.lines(lx, ly + 26 + 24 * len(legend) + 8, [
         "Pin order on modules differs between sellers:",
         "wire by the names printed next to the pins.",
-        "Grey pins on the board stay unconnected. IO16 and",
-        "IO17 belong to the PSRAM, D0-D3, CMD, CLK to flash.",
+        "Grey pins on the board stay unconnected. IO12 sets",
+        "the flash voltage at boot: nothing may pull it up.",
+        "IO16, IO17 belong to the PSRAM, D0-D3, CMD, CLK to flash.",
         "Rounded labels with the same name are one net."], 12, "text", gap=16)
     return s.render()
 

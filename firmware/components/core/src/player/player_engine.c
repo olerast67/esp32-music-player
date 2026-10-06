@@ -133,13 +133,26 @@ static void rebase(player_t *p) {
     p->seg_w0 = 0;
     p->seg_base = p->cur.open ? entry_rel(&p->cur) : 0;
     p->last_level = 0;
+    p->dop_last_marker = 0;  // nothing queued: the next DoP frame may take either marker
 }
 
 // ------------------------------------------------------------------------------- volume ----
+// Resolution the DSP rounds to (with TPDF dither below 32 bits). The negotiated bits only
+// describe the format: a sink that dithers itself (Bluetooth) gets Q31 without a second
+// dither, and a bit-perfect sink carries the whole word to the DAC (32-bit I2S slots), so a
+// 16-bit source is not re-quantised to 16 bits there when the DSP is active.
+static uint8_t dsp_out_bits(const player_t *p) {
+    uint32_t caps = p->sink ? p->sink->caps : 0;
+    if (caps & SINK_CAP_DITHERS) return 32;
+    uint8_t bits = p->sink_fmt.bits ? p->sink_fmt.bits : 32;
+    if ((caps & SINK_CAP_BITPERFECT) && bits < 24) bits = 24;
+    return bits;
+}
+
 static void dsp_apply(player_t *p) {
     if (!p->sink_open || p->dop) return;
     dsp_config_t c = p->dsp_user;
-    c.out_bits = p->sink_fmt.bits ? p->sink_fmt.bits : 32;
+    c.out_bits = dsp_out_bits(p);
     c.sw_volume = !p->hw_vol;
     float v = p->vol_db + p->fade_db;
     c.volume_db = p->hw_vol ? 0.0f : (v < 0.0f ? v : 0.0f);
@@ -225,7 +238,7 @@ static int chain_setup(player_t *p, const audio_format_t *src, const audio_forma
     p->rs_ch = out->channels;
     uint32_t cap = resampler_max_output(p->rs, p->chunk) + 1;
     if (cap > p->rs_cap || !p->rs_buf) {
-        int32_t *nb = core_malloc((size_t)cap * AUDIO_MAX_CHANNELS * sizeof(int32_t));
+        int32_t *nb = core_malloc(PLAYER_BUF_SAMPLES(cap) * sizeof(int32_t));
         if (!nb) {
             resampler_destroy(p->rs);
             p->rs = NULL;
@@ -238,31 +251,54 @@ static int chain_setup(player_t *p, const audio_format_t *src, const audio_forma
     return CORE_OK;
 }
 
-// Runs n decoded frames (in dec_buf) through upmix, resampler and DSP into p->pend.
+// DoP markers must alternate from frame to frame across entries too. Decoders start every
+// file with 0x05, so a gapless DSD album whose previous file ended on 0x05 would send two in a
+// row (DACs then drop out of DoP for a moment). A chunk that would repeat the last marker gets
+// both markers swapped (0x05 <-> 0xFA); later chunks of the entry then follow that phase.
+static void dop_keep_phase(player_t *p, int32_t *buf, uint32_t frames) {
+    if (!frames) return;
+    const uint32_t ch = p->sink_fmt.channels ? p->sink_fmt.channels : 1;  // after the upmix
+    uint8_t first = (uint8_t)((uint32_t)buf[0] >> 24);
+    if ((first == 0x05 || first == 0xFA) && first == p->dop_last_marker) {
+        for (size_t i = 0; i < (size_t)frames * ch; i++) buf[i] = (int32_t)((uint32_t)buf[i] ^ 0xFF000000u);
+    }
+    p->dop_last_marker = (uint8_t)((uint32_t)buf[(size_t)(frames - 1) * ch] >> 24);
+}
+
+// Runs n decoded frames (in dec_buf) through upmix, resampler and DSP into p->pend. The
+// DSP may add up to DSP_DRAIN_MAX frames (its delay line after a switch to bypass): both
+// buffers have that room.
 static void process(player_t *p, uint32_t n) {
     int32_t *buf = p->dec_buf;
     if (p->upmix) pcm_mono_to_stereo(buf, buf, n);
     int32_t *out = buf;
-    uint32_t frames = n;
+    uint32_t frames = n, cap = p->chunk + DSP_DRAIN_MAX;
     if (!p->dop) {
         if (p->rs) {
             uint32_t consumed = 0;
             frames = resampler_process(p->rs, buf, n, &consumed, p->rs_buf, p->rs_cap);
             if (consumed < n) CORE_LOGW(TAG, "resampler kept %lu frames", (unsigned long)(n - consumed));
             out = p->rs_buf;
+            cap = p->rs_cap + DSP_DRAIN_MAX;
         }
-        if (frames) dsp_process(p->dsp, out, frames);
+        frames = dsp_process_out(p->dsp, out, frames, cap);
+    } else {
+        dop_keep_phase(p, out, frames);
     }
     p->pend = out;
     p->pend_frames = frames;
 }
 
 // Pushes silence through the resampler and the DSP so their delay lines (the last
-// fraction of a millisecond of audio) reach the sink before it drains or closes.
+// fraction of a millisecond of audio) reach the sink before it drains or closes. A DSP
+// that already went to bypass may still hold its delay line: process(p, 0) plays it out.
 static void process_tail(player_t *p) {
-    if (p->dop || (!p->rs && dsp_is_bypass(p->dsp))) return;
-    uint32_t n = CORE_MIN(PLAYER_TAIL_FRAMES, p->chunk);
-    memset(p->dec_buf, 0, (size_t)n * AUDIO_MAX_CHANNELS * sizeof(int32_t));
+    if (p->dop) return;
+    uint32_t n = 0;
+    if (p->rs || !dsp_is_bypass(p->dsp)) {
+        n = CORE_MIN(PLAYER_TAIL_FRAMES, p->chunk);
+        memset(p->dec_buf, 0, (size_t)n * AUDIO_MAX_CHANNELS * sizeof(int32_t));
+    }
     process(p, n);
 }
 
@@ -290,7 +326,9 @@ static void sink_close(player_t *p, bool flush) {
 static void flush_output(player_t *p) {
     if (p->sink && p->sink_open && p->sink->flush) p->sink->flush(p->sink);
     p->pend_frames = 0;
-    if (p->drain == DRAIN_REOPEN) p->drain = DRAIN_NONE;
+    // Nothing is left to play out. A pending end-of-queue stop is dropped as well: the flush
+    // comes from a new selection (play, jump, previous) that must not be stopped by it.
+    p->drain = DRAIN_NONE;
     p->reopen_ready = false;
     dsp_reset(p->dsp);
     resampler_reset(p->rs);
@@ -375,8 +413,11 @@ static void status_output(player_t *p) {
     char detail[sizeof p->st.sink_detail] = "";
     if (p->sink_open && p->out_ready) {
         out = p->sink_fmt;
+        // Only a sink that passes samples unchanged can be bit-perfect (not Bluetooth: it
+        // re-dithers and encodes lossily).
+        const bool sink_bp = p->sink && (p->sink->caps & SINK_CAP_BITPERFECT);
         if (p->dop) {
-            bp = true;
+            bp = sink_bp;
         } else {
             flags = dsp_active_flags(p->dsp);
             if (p->rs) flags |= DSP_FLAG_RESAMPLE;
@@ -384,7 +425,7 @@ static void status_output(player_t *p) {
             bool fmt_ok = s->sample_rate == out.sample_rate && s->bits == out.bits && s->dop == out.dop &&
                           (s->channels == out.channels || (s->channels == 1 && out.channels == 2));
             bool vol_ok = p->hw_vol || p->vol_db + p->fade_db >= 0.0f;
-            bp = dsp_is_bypass(p->dsp) && !p->rs && vol_ok && fmt_ok;
+            bp = sink_bp && dsp_is_bypass(p->dsp) && !p->rs && vol_ok && fmt_ok;
         }
     }
     if (p->sink && p->sink->describe) p->sink->describe(p->sink, detail, sizeof detail);
@@ -452,9 +493,11 @@ typedef struct {
     uint32_t pos, gen, count;
 } qcopy_t;
 
+// The entry's library id comes out in the current library generation.
 static bool queue_copy(player_t *p, uint32_t pos, qcopy_t *out) {
     core_mutex_lock(p->mu);
     const pq_item_t *it = pq_at(&p->q, pos);
+    const uint32_t lib_gen = p->q.lib_gen;
     if (it) {
         out->it = *it;
         const char *path = pq_path(&p->q, it);
@@ -465,13 +508,129 @@ static bool queue_copy(player_t *p, uint32_t pos, qcopy_t *out) {
         out->count = p->q.count;
     }
     core_mutex_unlock(p->mu);
+    if (it) out->it.track_id = player_lib_id(p, out->it.track_id, lib_gen);
     return it != NULL;
+}
+
+// ------------------------------------------------------------------ library ids ----
+static void remap_abort(player_t *p) {
+    core_free(p->remap.items);
+    core_free(p->remap.ids);
+    memset(&p->remap, 0, sizeof p->remap);
+}
+
+// The metadata of an open entry follows a rescan too (status track id, album context).
+static void meta_follow(player_t *p, pmeta_t *m) {
+    library_t *lib = p->cfg.library;
+    const uint32_t now = library_generation(lib);
+    if (!lib || m->lib_gen == now) return;
+    uint32_t g = m->lib_gen;
+    lib_id_t id = m->track_id;
+    m->lib_gen = now;
+    if (id == LIB_ID_NONE || !library_translate_ids(lib, &g, &id, 1)) return;  // too old: ids kept
+    m->lib_gen = g;
+    m->track_id = id;
+    m->album_id = LIB_ID_NONE;  // album ids are renumbered as well
+    if (id != LIB_ID_NONE && library_get_track(lib, id, &p->lt) == CORE_OK) m->album_id = p->lt.album_id;
+}
+
+// Library ids in the queue belong to one index snapshot. After a rescan they are translated
+// into a copy of items[], PLAYER_REMAP_SLICE entries per call, and the copy is swapped in at
+// the end: a long queue never holds the audio loop. An edit of the queue meanwhile starts
+// the translation again; a second rescan before the end leaves the ids as they are.
+static void remap_step(player_t *p) {
+    library_t *lib = p->cfg.library;
+    if (!lib) return;
+    if (p->cur.open && p->cur.meta.lib_gen != library_generation(lib)) {
+        meta_follow(p, &p->cur.meta);
+        core_mutex_lock(p->mu);
+        if (!p->sw_pending) p->st.track_id = p->cur.meta.track_id;  // else at the switch
+        core_mutex_unlock(p->mu);
+    }
+    if (p->next.open) meta_follow(p, &p->next.meta);
+    if (p->remap.items && (p->q.gen != p->remap.qgen || p->q.lib_gen != p->remap.from)) remap_abort(p);
+    if (!p->remap.items) {
+        const uint32_t now = library_generation(lib);
+        if (now == p->q.lib_gen) return;
+        if (p->q.count == 0) {
+            core_mutex_lock(p->mu);
+            p->q.lib_gen = now;
+            core_mutex_unlock(p->mu);
+            return;
+        }
+        p->remap.items = core_malloc((size_t)p->q.cap * sizeof *p->remap.items);
+        p->remap.ids = core_malloc(PLAYER_REMAP_SLICE * sizeof *p->remap.ids);
+        if (!p->remap.items || !p->remap.ids) {
+            remap_abort(p);  // memory is short: try again at the next iteration
+            return;
+        }
+        p->remap.count = p->q.count;
+        p->remap.qgen = p->q.gen;
+        p->remap.from = p->q.lib_gen;
+    }
+    // Only this thread edits the queue: it reads items[] without the lock.
+    const uint32_t at = p->remap.at, n = CORE_MIN(PLAYER_REMAP_SLICE, p->remap.count - at);
+    pq_item_t *dst = p->remap.items + at;
+    memcpy(dst, p->q.items + at, (size_t)n * sizeof *dst);
+    for (uint32_t i = 0; i < n; i++) p->remap.ids[i] = dst[i].track_id;
+    uint32_t g = p->remap.from;
+    const bool ok = library_translate_ids(lib, &g, p->remap.ids, n) && (at == 0 || g == p->remap.to);
+    if (!ok) {
+        CORE_LOGW(TAG, "queue: library ids of an older index kept (two rescans in a row)");
+        remap_abort(p);
+        core_mutex_lock(p->mu);
+        p->q.lib_gen = library_generation(lib);
+        core_mutex_unlock(p->mu);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) dst[i].track_id = p->remap.ids[i];
+    p->remap.to = g;
+    p->remap.at = at + n;
+    if (p->remap.at < p->remap.count) return;
+    core_mutex_lock(p->mu);
+    pq_item_t *old = p->q.items;
+    p->q.items = p->remap.items;
+    p->q.lib_gen = p->remap.to;
+    core_mutex_unlock(p->mu);
+    p->remap.items = NULL;
+    core_free(old);
+    remap_abort(p);
+}
+
+// Before ids of a batch join the queue: the queue's own ids are current (a translation that
+// is running is finished now, which is O(n) but rare) and the batch's are brought to the
+// same generation.
+static void lib_align(player_t *p, pq_batch_t *b) {
+    library_t *lib = p->cfg.library;
+    if (!lib || !b) return;
+    for (int guard = 0; guard < 2 && p->q.count && (p->remap.items || p->q.lib_gen != library_generation(lib));
+         guard++) {
+        do remap_step(p);
+        while (p->remap.items);
+    }
+    if (p->q.count == 0 || b->lib_gen == p->q.lib_gen) return;
+    lib_id_t *ids = core_malloc((size_t)b->count * sizeof *ids);
+    if (!ids) return;
+    for (uint32_t i = 0; i < b->count; i++) ids[i] = b->items[i].track_id;
+    uint32_t g = b->lib_gen;
+    if (library_translate_ids(lib, &g, ids, b->count) && g == p->q.lib_gen) {
+        for (uint32_t i = 0; i < b->count; i++) b->items[i].track_id = ids[i];
+        b->lib_gen = g;
+    }
+    core_free(ids);
 }
 
 static void set_cur_pos(player_t *p, uint32_t pos) {
     core_mutex_lock(p->mu);
     if (pos < p->q.count) p->q.cur = pos;
     core_mutex_unlock(p->mu);
+}
+
+// While sw_pending the listener still hears the previous entry (prev_qpos), and the status
+// shows it: commands that depend on "the current track" refer to that one. False when the
+// queue changed since (the position would name another entry).
+static bool audible_is_prev(const player_t *p) {
+    return p->sw_pending && p->prev_qgen == p->q.gen && p->prev_qpos < p->q.count;
 }
 
 // Natural successor of pos: REPEAT_ONE handled by the caller.
@@ -559,6 +718,9 @@ static bool open_current(player_t *p) {
         p->next_tried = false;
     } else {
         track_close(&p->cur);
+        // A slot prepared for another position (the user jumped away during the last seconds
+        // of an entry) would block the prefetch for this one and hold a decoder and a ring.
+        if (p->next.open) next_close(p);
         int err = player_meta_open(p, &p->cur, &qc.it, qc.has_path ? qc.path : NULL, qc.pos);
         if (err != CORE_OK) {
             const char *name = qc.has_path ? qc.path : p->cur.meta.path;
@@ -771,6 +933,8 @@ static void entry_end(player_t *p, int err) {
     }
     const uint32_t rate = t->info.fmt.sample_rate, dur = t->meta.duration_ms;
     if (p->repeat == REPEAT_ONE && t->frames_out > 0) {
+        p->prev_qpos = p->q.cur;
+        p->prev_qgen = p->q.gen;
         if (t->started) player_scrobble_track(p, t, true);
         uint64_t prev_w0 = p->seg_w0, prev_base = p->seg_base;
         if (decoder_seek(t->dec, t->start_frame) == CORE_OK) {
@@ -799,6 +963,8 @@ static void entry_end(player_t *p, int err) {
     }
     uint32_t npos;
     bool has = next_pos(p, p->q.cur, &npos);
+    p->prev_qpos = p->q.cur;  // stays audible until its tail has left the sink
+    p->prev_qgen = p->q.gen;
     if (t->started) player_scrobble_track(p, t, err == 0);
     if (!has) {
         if (p->next.shared) next_close(p);
@@ -1017,9 +1183,9 @@ static void seek_to(player_t *p, uint32_t ms) {
 static void cmd_play(player_t *p, pq_batch_t *b, uint32_t start, bool shuffle) {
     finish_current(p, false);
     next_close(p);
+    // The commanding thread already shuffled the batch (player.c): taking it is O(1).
     core_mutex_lock(p->mu);
-    uint32_t seed = pq_rand(&p->rng);
-    pq_replace(&p->q, b, start, shuffle, false, seed);
+    pq_replace(&p->q, b, start, shuffle, true, b ? b->seed : 0);
     core_mutex_unlock(p->mu);
     post_queue(p);
     if (p->q.count == 0) {
@@ -1030,21 +1196,30 @@ static void cmd_play(player_t *p, pq_batch_t *b, uint32_t start, bool shuffle) {
 }
 
 static void cmd_enqueue(player_t *p, pq_batch_t *b, bool play_next) {
+    lib_align(p, b);
+    pq_t old;
     core_mutex_lock(p->mu);
-    uint32_t added = pq_insert(&p->q, b, play_next);
+    // Prepared on a copy of the queue: swapped in. Else (short queue, or it changed since the
+    // command) inserted in place.
+    const bool swapped = b->prep && b->prep->play_next == play_next && pq_prep_apply(&p->q, b->prep, &old);
+    uint32_t added = swapped ? b->prep->added : pq_insert(&p->q, b, play_next);
     core_mutex_unlock(p->mu);
+    if (swapped) pq_free(&old);
     if (added < b->count) CORE_LOGW(TAG, "queue full: %lu of %lu added", (unsigned long)added, (unsigned long)b->count);
     if (added) post_queue(p);
 }
 
-static void cmd_remove(player_t *p, uint32_t pos) {
+static void cmd_remove(player_t *p, uint32_t pos, pq_prep_t *pr) {
     if (pos >= p->q.count) return;
     bool is_cur = pos == p->q.cur;
     bool was_last = pos + 1 == p->q.count;
     if (is_cur) finish_current(p, false);
+    pq_t old;
     core_mutex_lock(p->mu);
-    pq_remove(&p->q, pos);
+    const bool swapped = pr && pr->pos == pos && pq_prep_apply(&p->q, pr, &old);
+    if (!swapped) pq_remove(&p->q, pos);
     core_mutex_unlock(p->mu);
+    if (swapped) pq_free(&old);
     post_queue(p);
     if (p->q.count == 0) {
         stop_playback(p);
@@ -1066,8 +1241,27 @@ static void cmd_remove(player_t *p, uint32_t pos) {
     select_entry(p, p->q.cur, st);
 }
 
+// Starts pos at ms (a reopen, e.g. seeking back into the entry that is still audible).
+static void select_at(player_t *p, uint32_t pos, uint32_t ms) {
+    select_entry(p, pos, p->state);
+    if (!ms) return;
+    p->pending_start_ms = ms;
+    p->pending_start_valid = true;
+    core_mutex_lock(p->mu);
+    p->st.position_ms = ms;
+    core_mutex_unlock(p->mu);
+    post_position(p, ms);
+}
+
 static void cmd_next(player_t *p) {
     if (p->q.count == 0) return;
+    if (audible_is_prev(p) && p->cur.open && p->prev_qpos != p->q.cur) {
+        // The next entry of what the listener hears is the one already decoding: start it
+        // now (its first frames are dropped with the previous tail). Not for repeat-one,
+        // where both are the same entry.
+        select_entry(p, p->q.cur, p->state);
+        return;
+    }
     uint32_t npos;
     if (!pq_step(&p->q, p->q.cur, +1, p->repeat != REPEAT_OFF, &npos)) return;
     select_entry(p, npos, p->state);
@@ -1075,6 +1269,13 @@ static void cmd_next(player_t *p) {
 
 static void cmd_prev(player_t *p) {
     if (p->q.count == 0) return;
+    if (audible_is_prev(p)) {
+        // Restart it after 3 s, else go to the entry before it (restart when there is none).
+        uint32_t npos = p->prev_qpos;
+        if (p->last_pos_ms <= PLAYER_PREV_RESTART_MS) pq_step(&p->q, p->prev_qpos, -1, p->repeat == REPEAT_ALL, &npos);
+        select_entry(p, npos, p->state);
+        return;
+    }
     if (p->cur.open && audible_ms(p) > PLAYER_PREV_RESTART_MS) {
         seek_to(p, 0);
         return;
@@ -1087,12 +1288,28 @@ static void cmd_prev(player_t *p) {
     select_entry(p, npos, p->state);
 }
 
+// Absolute seek. While the previous entry is still audible the position refers to it (the
+// progress bar shows it): inside it the entry is reopened there, past its end the seek
+// continues into the current one.
+static void cmd_seek(player_t *p, int64_t ms) {
+    if (ms < 0) ms = 0;
+    if (ms > UINT32_MAX) ms = UINT32_MAX;
+    if (audible_is_prev(p)) {
+        const uint32_t dur = p->prev_duration_ms;
+        if (dur && ms >= dur) {
+            seek_to(p, (uint32_t)(ms - dur));
+        } else {
+            select_at(p, p->prev_qpos, (uint32_t)ms);
+        }
+        return;
+    }
+    seek_to(p, (uint32_t)ms);
+}
+
 static void cmd_seek_rel(player_t *p, int32_t delta) {
     if (p->q.count == 0) return;
-    int64_t pos = (int64_t)audible_ms(p) + delta;
-    if (pos < 0) pos = 0;
-    if (pos > UINT32_MAX) pos = UINT32_MAX;
-    seek_to(p, (uint32_t)pos);
+    const uint32_t from = audible_is_prev(p) ? p->last_pos_ms : audible_ms(p);
+    cmd_seek(p, (int64_t)from + delta);
 }
 
 static void do_pause(player_t *p) {
@@ -1124,11 +1341,17 @@ static void do_resume(player_t *p) {
     set_state(p, PLAYER_PLAYING);
 }
 
-static void cmd_shuffle(player_t *p, bool on) {
+static void cmd_shuffle(player_t *p, bool on, uint32_t seed, pq_prep_t *pr) {
+    pq_t old;
+    bool swapped = false;
     core_mutex_lock(p->mu);
     bool change = p->q.shuffled != on;
-    if (change) pq_set_shuffle(&p->q, on, pq_rand(&p->rng));
+    if (change) {
+        swapped = pr && pr->q.shuffled == on && pq_prep_apply(&p->q, pr, &old);
+        if (!swapped) pq_set_shuffle(&p->q, on, seed);
+    }
     core_mutex_unlock(p->mu);
+    if (swapped) pq_free(&old);
     if (!change) return;
     if (p->cur.open) p->cur.qpos = p->q.cur;
     post_queue(p);
@@ -1159,6 +1382,9 @@ static void cmd_sleep(player_t *p, uint32_t minutes) {
 
 static void cmd_sink(player_t *p, audio_sink_t *s) {
     if (s == p->sink) return;
+    // The queue ended and its tail was playing out: the old output took it along, so the
+    // stop completes now (instead of reopening the last entry on the new output).
+    const bool stop_pending = p->drain == DRAIN_STOP;
     bool had = p->cur.open;
     uint64_t rel = had ? audible_rel(p) : 0;
     if (p->sink && p->sink_open) {
@@ -1199,7 +1425,10 @@ static void cmd_sink(player_t *p, audio_sink_t *s) {
     }
     rebase(p);
     p->seg_base = rel;
-    if (!s) {
+    if (stop_pending) {
+        p->resume_on_sink = false;
+        finish_stop(p);
+    } else if (!s) {
         if (p->state == PLAYER_PLAYING) {
             p->resume_on_sink = true;
             set_state(p, PLAYER_PAUSED);
@@ -1256,7 +1485,8 @@ void player_engine_apply(player_t *p, const pcmd_t *c) {
         pq_batch_free(c->ptr);
         break;
     case PCMD_REMOVE:
-        cmd_remove(p, c->u);
+        cmd_remove(p, c->u, c->ptr);
+        pq_prep_free(c->ptr);
         break;
     case PCMD_JUMP:
         if (c->u < p->q.count) select_entry(p, c->u, PLAYER_PLAYING);
@@ -1272,13 +1502,15 @@ void player_engine_apply(player_t *p, const pcmd_t *c) {
     case PCMD_TOGGLE:
         if (p->state == PLAYER_PLAYING) {
             do_pause(p);
+        } else if (!sink_has(p) && p->state == PLAYER_PAUSED && p->resume_on_sink) {
+            p->resume_on_sink = false;  // paused without output and set to resume: now it stays paused
         } else {
             do_resume(p);
         }
         break;
     case PCMD_PAUSE:
         do_pause(p);
-        if (p->state == PLAYER_STOPPED) p->resume_on_sink = false;
+        p->resume_on_sink = false;  // also while waiting for an output (mode switch, Wi-Fi mode)
         break;
     case PCMD_RESUME:
         do_resume(p);
@@ -1293,7 +1525,7 @@ void player_engine_apply(player_t *p, const pcmd_t *c) {
         cmd_prev(p);
         break;
     case PCMD_SEEK:
-        seek_to(p, c->u);
+        if (p->q.count) cmd_seek(p, c->u);
         break;
     case PCMD_SEEK_REL:
         cmd_seek_rel(p, c->i);
@@ -1305,7 +1537,8 @@ void player_engine_apply(player_t *p, const pcmd_t *c) {
         set_volume(p, p->vol_db + (float)c->i * p->vol_step, true);
         break;
     case PCMD_SHUFFLE:
-        cmd_shuffle(p, c->flag);
+        cmd_shuffle(p, c->flag, c->u, c->ptr);
+        pq_prep_free(c->ptr);
         break;
     case PCMD_REPEAT:
         if ((repeat_mode_t)c->u != p->repeat) {
@@ -1376,6 +1609,7 @@ static void sleep_tick(player_t *p) {
     if (left <= 0) {
         p->sleep_on = false;
         do_pause(p);
+        p->resume_on_sink = false;  // a sleep timer that fired without an output keeps it paused
         p->fade_db = 0.0f;
         volume_apply(p, false);
         status_output(p);
@@ -1404,12 +1638,12 @@ static void sleep_tick(player_t *p) {
 // ---------------------------------------------------------------------------- run loop ----
 int player_engine_set_chunk(player_t *p, uint32_t frames) {
     if (frames == p->chunk) return CORE_OK;
-    int32_t *nb = core_malloc((size_t)frames * AUDIO_MAX_CHANNELS * sizeof(int32_t));
+    int32_t *nb = core_malloc(PLAYER_BUF_SAMPLES(frames) * sizeof(int32_t));
     if (!nb) return CORE_ENOMEM;
     uint32_t rs_cap = p->rs ? resampler_max_output(p->rs, frames) + 1 : 0;
     int32_t *nrs = NULL;
     if (rs_cap > p->rs_cap) {
-        nrs = core_malloc((size_t)rs_cap * AUDIO_MAX_CHANNELS * sizeof(int32_t));
+        nrs = core_malloc(PLAYER_BUF_SAMPLES(rs_cap) * sizeof(int32_t));
         if (!nrs) {
             core_free(nb);
             return CORE_ENOMEM;
@@ -1419,7 +1653,7 @@ int player_engine_set_chunk(player_t *p, uint32_t frames) {
     if (p->pend_frames) {
         size_t n = (size_t)p->pend_frames * p->sink_fmt.channels;
         int32_t *dst = nb;
-        if (n > (size_t)frames * AUDIO_MAX_CHANNELS) {
+        if (n > PLAYER_BUF_SAMPLES(frames)) {
             core_free(nb);
             core_free(nrs);
             return CORE_EAGAIN;  // try again once the pending frames are written
@@ -1439,6 +1673,7 @@ int player_engine_set_chunk(player_t *p, uint32_t frames) {
 }
 
 void player_engine_close(player_t *p) {
+    remap_abort(p);
     if (p->cur.open && p->cur.started) player_scrobble_track(p, &p->cur, false);  // playing at shutdown
     track_close(&p->cur);
     track_close(&p->next);
@@ -1469,6 +1704,7 @@ int32_t player_run_once(player_t *p) {
     }
     for (uint32_t i = 0; i < n; i++) player_engine_apply(p, &p->work[i]);
     if (p->next.open && p->next.qgen != p->q.gen) next_close(p);  // the queue changed under it
+    remap_step(p);  // library ids after a rescan
 
     sleep_tick(p);
     player_scrobble_poll(p);

@@ -12,8 +12,14 @@
 // a PC ("D:\Music\a.mp3", "/Music/a.mp3") are mapped onto the card that holds the
 // playlist ("/sdcard/Music/a.mp3"). Text encoding: UTF-8 with or without BOM, or
 // CP1251 / Latin-1 detected with text_detect_legacy().
+//
+// CUE ranges of saved entries go into an extension line before the path
+// ("#EXT-EMP-RANGE:<start ms>,<end ms>"), which other players ignore. A save that lost power
+// between "remove" and "rename" leaves only "<name>.tmp": loading falls back to it and the
+// next save puts it in place first, so the only complete copy is never overwritten.
 #include "core/playlist.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -257,7 +263,14 @@ typedef struct {
 } line_reader_t;
 
 static line_reader_t *lr_open(const char *path) {
+    errno = 0;
     FILE *f = fopen(path, "rb");
+    if (!f && errno == ENOENT) {
+        char tmp[CORE_PATH_MAX + 8];
+        if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) < sizeof tmp && (f = fopen(tmp, "rb")) != NULL) {
+            CORE_LOGW(TAG, "%s missing, reading %s (interrupted save)", path, tmp);
+        }
+    }
     if (!f) return NULL;
     line_reader_t *lr = core_calloc(1, sizeof *lr);
     uint8_t *sample = core_malloc(LR_SAMPLE);
@@ -284,6 +297,9 @@ static line_reader_t *lr_open(const char *path) {
         for (size_t i = 0; i < n; i++) {
             if (!sample[i]) sample[i] = ' ';
         }
+        // A sample cut inside a multi-byte character is not valid UTF-8 and would be taken
+        // for CP1251: drop the cut sequence.
+        if (n == LR_SAMPLE) n = tagf_trim_partial_utf8(sample, n);
         lr->enc = text_detect_legacy(sample, n);
     }
     core_free(sample);
@@ -339,7 +355,15 @@ static char *lr_next(line_reader_t *lr) {
     }
     if (!any) return NULL;
     text_encoding_t enc = lr->enc;
-    if (enc == TEXT_ENC_UTF8 && !text_is_valid_utf8(lr->raw, n)) enc = text_detect_legacy(lr->raw, n);
+    bool high = false;
+    for (size_t i = 0; i < n && !high; i++) high = lr->raw[i] >= 0x80;
+    if (high && text_is_valid_utf8(lr->raw, n)) {
+        // Valid UTF-8 with non-ASCII text is UTF-8 whatever the sample said (a CP1251 or
+        // Latin-1 line practically never is valid UTF-8).
+        enc = TEXT_ENC_UTF8;
+    } else if (enc == TEXT_ENC_UTF8 && high) {
+        enc = text_detect_legacy(lr->raw, n);
+    }
     text_to_utf8(lr->raw, n, enc, lr->line, sizeof lr->line);
     return lr->line;
 }
@@ -393,7 +417,8 @@ playlist_t *playlist_load_m3u(const char *path) {
     mount_of(path, mount, sizeof mount);
     playlist_entry_t *e = core_calloc(1, sizeof *e);
     char *line;
-    bool pending = false;
+    bool pending = false, ranged = false;
+    unsigned long r_start = 0, r_end = 0;
     while (e && (line = lr_next(lr)) != NULL) {
         text_trim(line);
         if (!line[0]) continue;
@@ -401,13 +426,18 @@ playlist_t *playlist_load_m3u(const char *path) {
             if (!strncmp(line, "#EXTINF:", 8)) {
                 parse_extinf(line + 8, e->title, sizeof e->title, e->artist, sizeof e->artist);
                 pending = true;
+            } else if (!strncmp(line, "#EXT-EMP-RANGE:", 15)) {
+                ranged = sscanf(line + 15, "%lu,%lu", &r_start, &r_end) == 2 && r_start <= UINT32_MAX &&
+                         r_end <= UINT32_MAX;
             }
             continue;
         }
         if (!pending) e->title[0] = e->artist[0] = 0;
         pending = false;
+        e->start_ms = ranged ? (uint32_t)r_start : 0;
+        e->end_ms = ranged && r_end > r_start ? (uint32_t)r_end : 0;
+        ranged = false;
         if (!resolve_entry(dir, mount, line, e->path, sizeof e->path)) continue;
-        e->start_ms = e->end_ms = 0;
         if (playlist_add(p, e) == CORE_ENOMEM) {
             CORE_LOGW(TAG, "%s: out of memory after %u entries", path, (unsigned)p->count);
             break;
@@ -626,6 +656,9 @@ int playlist_save_m3u8(const playlist_t *p, const char *path) {
     core_path_dirname(path, dir, sizeof dir);
     if (!strcmp(dir, ".") && !strchr(path, '/')) dir[0] = 0;
     if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) >= sizeof tmp) return CORE_EINVAL;
+    // An earlier save lost power between "remove" and "rename": the .tmp is the only complete
+    // copy (playlist_load_m3u() read it). Put it in place before it is overwritten.
+    if (!lfs_exists(path) && lfs_exists(tmp) && lfs_replace(tmp, path) != CORE_OK) return CORE_EIO;
     FILE *f = fopen(tmp, "wb");
     if (!f) return CORE_EIO;
     bool ok = fputs("#EXTM3U\n", f) >= 0;
@@ -636,6 +669,10 @@ int playlist_save_m3u8(const playlist_t *p, const char *path) {
         if (*title || *artist) {
             long dur = it->end_ms > it->start_ms ? (long)((it->end_ms - it->start_ms) / 1000) : -1;
             ok = fprintf(f, "#EXTINF:%ld,%s%s%s\n", dur, artist, (*artist && *title) ? " - " : "", title) > 0;
+        }
+        if (ok && (it->start_ms || it->end_ms)) {
+            // A CUE track: without its range the entry would play the whole image.
+            ok = fprintf(f, "#EXT-EMP-RANGE:%lu,%lu\n", (unsigned long)it->start_ms, (unsigned long)it->end_ms) > 0;
         }
         relative_path(dir, p->pool + it->path, rel, sizeof rel);
         if (ok) ok = fprintf(f, "%s\n", rel) > 0;

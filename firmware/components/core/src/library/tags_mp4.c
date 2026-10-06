@@ -9,12 +9,14 @@
 #include "lib_priv.h"
 
 #define MP4_MAX_DEPTH 8
-#define MP4_MAX_BOXES 512
+#define MP4_MAX_BOXES 512    // boxes per level
+#define MP4_MAX_READS 4096   // box headers per file: a crafted file cannot keep the scan busy
 
 typedef struct {
     core_stream_t *s;
     track_tags_t *t;
     bool got_entry;
+    uint32_t reads;          // box headers read so far
 } mp4ctx_t;
 
 typedef struct {
@@ -23,23 +25,28 @@ typedef struct {
     int64_t end;   // first byte after the box
 } box_t;
 
-static bool box_read(core_stream_t *s, int64_t pos, int64_t end, box_t *b) {
+// Reads the box header at pos inside [pos, end). The box always ends after its header and
+// no later than end, so every loop over boxes moves forward: a 64-bit size near 2^64 would
+// otherwise wrap pos + size below pos and walk backwards (exponentially, through the levels).
+static bool box_read(mp4ctx_t *c, int64_t pos, int64_t end, box_t *b) {
     uint8_t h[16];
-    if (pos + 8 > end || tags_read_at(s, pos, h, 8) != CORE_OK) return false;
+    if (pos < 0 || pos + 8 > end || ++c->reads > MP4_MAX_READS) return false;
+    if (tags_read_at(c->s, pos, h, 8) != CORE_OK) return false;
     uint64_t size = tags_rd_be32(h);
     int64_t hdr = 8;
     memcpy(b->type, h + 4, 4);
     if (size == 1) {
-        if (pos + 16 > end || tags_read_at(s, pos + 8, h + 8, 8) != CORE_OK) return false;
+        if (pos + 16 > end || tags_read_at(c->s, pos + 8, h + 8, 8) != CORE_OK) return false;
         size = tags_rd_be64(h + 8);
         hdr = 16;
     } else if (size == 0) {
         size = (uint64_t)(end - pos);
     }
     if (size < (uint64_t)hdr) return false;
+    const uint64_t room = (uint64_t)(end - pos);
     b->body = pos + hdr;
-    b->end = (int64_t)CORE_MIN((uint64_t)end, (uint64_t)pos + size);  // truncated files: clamp
-    return true;
+    b->end = pos + (int64_t)CORE_MIN(size, room);  // truncated files: clamp to the parent
+    return b->end > pos && b->end >= b->body;
 }
 
 static bool is_type(const box_t *b, const char *t) { return memcmp(b->type, t, 4) == 0; }
@@ -60,7 +67,7 @@ static void ilst_item(mp4ctx_t *c, const box_t *item) {
     int64_t pos = item->body;
     for (int i = 0; i < 16; i++) {
         box_t b;
-        if (!box_read(c->s, pos, item->end, &b)) break;
+        if (!box_read(c, pos, item->end, &b)) break;
         pos = b.end;
         if (is_type(&b, "name") && b.end - b.body > 4) {
             size_t n = (size_t)CORE_MIN(b.end - b.body - 4, (int64_t)sizeof name - 1);
@@ -134,7 +141,7 @@ static void ilst_item(mp4ctx_t *c, const box_t *item) {
 static void sample_entry(mp4ctx_t *c, const box_t *stsd) {
     // stsd: version/flags(4), entry count(4), then the first sample entry box.
     box_t e;
-    if (c->got_entry || !box_read(c->s, stsd->body + 8, stsd->end, &e)) return;
+    if (c->got_entry || !box_read(c, stsd->body + 8, stsd->end, &e)) return;
     uint8_t d[28];
     if (e.end - e.body < 28 || tags_read_at(c->s, e.body, d, sizeof d) != CORE_OK) return;
     track_tags_t *t = c->t;
@@ -149,7 +156,7 @@ static void sample_entry(mp4ctx_t *c, const box_t *stsd) {
         t->bits = (uint8_t)tags_rd_be16(d + 18);
         // The "alac" child box holds the real configuration (rates above 65535 Hz).
         box_t cfg;
-        if (box_read(c->s, e.body + 28, e.end, &cfg) && is_type(&cfg, "alac") && cfg.end - cfg.body >= 28) {
+        if (box_read(c, e.body + 28, e.end, &cfg) && is_type(&cfg, "alac") && cfg.end - cfg.body >= 28) {
             uint8_t a[28];
             if (tags_read_at(c->s, cfg.body, a, sizeof a) == CORE_OK) {
                 t->bits = a[4 + 5];
@@ -164,7 +171,7 @@ static void walk(mp4ctx_t *c, int64_t pos, int64_t end, int depth) {
     if (depth > MP4_MAX_DEPTH) return;
     for (int i = 0; i < MP4_MAX_BOXES; i++) {
         box_t b;
-        if (!box_read(c->s, pos, end, &b)) return;
+        if (!box_read(c, pos, end, &b)) return;
         pos = b.end;
         if (is_type(&b, "moov") || is_type(&b, "trak") || is_type(&b, "mdia") || is_type(&b, "minf") ||
             is_type(&b, "stbl") || is_type(&b, "udta")) {
@@ -181,7 +188,7 @@ static void walk(mp4ctx_t *c, int64_t pos, int64_t end, int depth) {
             int64_t p = b.body;
             for (int k = 0; k < MP4_MAX_BOXES; k++) {
                 box_t item;
-                if (!box_read(c->s, p, b.end, &item)) break;
+                if (!box_read(c, p, b.end, &item)) break;
                 p = item.end;
                 ilst_item(c, &item);
             }
@@ -218,7 +225,7 @@ static void walk(mp4ctx_t *c, int64_t pos, int64_t end, int depth) {
 }
 
 int tags_parse_mp4(core_stream_t *s, int64_t start, int64_t file_size, track_tags_t *t) {
-    mp4ctx_t c = {s, t, false};
+    mp4ctx_t c = {s, t, false, 0};
     walk(&c, start, file_size, 0);
     if (t->codec == CODEC_UNKNOWN) t->codec = CODEC_AAC;
     return CORE_OK;

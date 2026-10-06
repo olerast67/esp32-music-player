@@ -154,6 +154,62 @@ int btn_machine_update(btn_machine_t *m, bool raw_pressed, uint32_t now_ms, ui_i
 bool btn_machine_busy(const btn_machine_t *m) { return m->deb.stable || m->deb.pending; }
 
 // ---------------------------------------------------------------------------
+// Expander reads driven by its INT line
+// ---------------------------------------------------------------------------
+void exp_sched_init(exp_sched_t *s, bool has_int, uint32_t now_ms) {
+    s->has_int = has_int;
+    s->stuck = false;
+    s->retry = true;  // the first poll reads
+    s->low_timing = false;
+    s->missed = 0;
+    s->low_since_ms = now_ms;
+    s->last_read_ms = now_ms;
+}
+
+exp_read_t exp_sched_reason(const exp_sched_t *s, bool int_low, bool busy, uint32_t now_ms) {
+    if (!exp_sched_int_usable(s)) return EXP_READ_ALWAYS;
+    if (s->retry || int_low) return EXP_READ_INT;
+    if (busy) return EXP_READ_BUSY;
+    return (uint32_t)(now_ms - s->last_read_ms) >= INPUT_EXP_FALLBACK_MS ? EXP_READ_FALLBACK : EXP_READ_NONE;
+}
+
+bool exp_sched_should_read(const exp_sched_t *s, bool int_low, bool busy, uint32_t now_ms) {
+    return exp_sched_reason(s, int_low, busy, now_ms) != EXP_READ_NONE;
+}
+
+bool exp_sched_note_levels(exp_sched_t *s, exp_read_t why, bool changed) {
+    if (!exp_sched_int_usable(s) || !changed) return false;
+    if (why == EXP_READ_INT) {
+        s->missed = 0;  // INT announced a change: the line works
+        return false;
+    }
+    if (why != EXP_READ_FALLBACK) return false;
+    if (++s->missed < INPUT_INT_MISSED_MAX) return false;
+    s->stuck = true;
+    return true;
+}
+
+bool exp_sched_after_read(exp_sched_t *s, bool ok, bool int_low_after, uint32_t now_ms) {
+    s->last_read_ms = now_ms;
+    s->retry = !ok;
+    if (!exp_sched_int_usable(s)) return false;
+    if (!ok || !int_low_after) {
+        // A failed read says nothing about the line; a released line is fine.
+        if (ok) s->low_timing = false;
+        return false;
+    }
+    // Low right after a good read: a new change (bounce) or a line that never goes high.
+    if (!s->low_timing) {
+        s->low_timing = true;
+        s->low_since_ms = now_ms;
+        return false;
+    }
+    if ((uint32_t)(now_ms - s->low_since_ms) < INPUT_INT_STUCK_MS) return false;
+    s->stuck = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Wheel
 // ---------------------------------------------------------------------------
 int32_t encoder_wrap_delta(int32_t prev, int32_t now, int32_t modulus) {

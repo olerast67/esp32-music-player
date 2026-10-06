@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Library scanner and index builder. Walks music_root, reuses unchanged records of
 // the loaded snapshot, parses tags of new and changed files, and writes a complete
-// new index into <db_dir>/tmp which library.c swaps in. Design: top of library.c.
+// index of a new generation, which library.c swaps in. Design: top of library.c.
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,49 +14,116 @@
 #define SCAN_MAX_DEPTH 32
 #define SCAN_DIR_MAX_ENTRIES 20000
 
+// ================================================================== pacing ===
+// The scan task may run above the idle task: CPU-bound stretches (sorting tens of thousands
+// of entries takes seconds on the device) call the throttle at least every PACE_MS, which
+// lets the platform yield, and poll for cancellation through the progress callback.
+#define PACE_MS 5u
+#define PACE_STEPS 64u         // cheap steps between two looks at the clock
+#define PACE_FORCE_MIN 4096u   // sorts from this size also pace after every merge pass
+
+typedef struct {
+    library_t *lib;
+    lib_scan_cb_t cb;
+    void *user;
+    const lib_scan_progress_t *prog;
+    uint32_t last_ms, steps;
+    bool counting;   // pass 1: progress reports no total yet
+    bool cancelled;
+} pace_t;
+
+// Throttle and cancel poll now. Returns false once the scan is cancelled.
+static bool pace_now(pace_t *p) {
+    if (!p) return true;
+    if (p->lib->throttle) p->lib->throttle(p->lib->throttle_user);
+    if (p->cb && !p->cancelled) {
+        lib_scan_progress_t pr = *p->prog;
+        pr.current_path = "";
+        if (p->counting) pr.files_seen = pr.files_total = 0;
+        if (!p->cb(&pr, p->user)) p->cancelled = true;
+    }
+    p->last_ms = core_now_ms();
+    p->steps = 0;
+    return !p->cancelled;
+}
+
+// pace_now() once PACE_MS have passed since the last one: call it from every loop step.
+static inline bool pace(pace_t *p) {
+    if (!p) return true;
+    if (p->cancelled) return false;
+    if (++p->steps < PACE_STEPS) return true;
+    p->steps = 0;
+    if (core_now_ms() - p->last_ms < PACE_MS) return true;
+    return pace_now(p);
+}
+
 // ================================================================= sorting ===
 // Stable merge sort of uint32 items with a context (qsort has none in C17).
 typedef int (*u32_cmp_t)(const void *ctx, uint32_t a, uint32_t b);
 
-static void merge_pass(uint32_t *a, uint32_t *tmp, uint32_t n, u32_cmp_t cmp, const void *ctx) {
+static bool merge_pass(uint32_t *a, uint32_t *tmp, uint32_t n, u32_cmp_t cmp, const void *ctx, pace_t *pc) {
     for (uint32_t width = 1; width < n; width *= 2) {
         for (uint32_t lo = 0; lo < n; lo += 2 * width) {
             uint32_t mid = CORE_MIN(lo + width, n), hi = CORE_MIN(lo + 2 * width, n);
             uint32_t i = lo, j = mid, k = lo;
-            while (i < mid && j < hi) tmp[k++] = cmp(ctx, a[j], a[i]) < 0 ? a[j++] : a[i++];
+            while (i < mid && j < hi) {
+                tmp[k++] = cmp(ctx, a[j], a[i]) < 0 ? a[j++] : a[i++];
+                if (!pace(pc)) return false;
+            }
             while (i < mid) tmp[k++] = a[i++];
             while (j < hi) tmp[k++] = a[j++];
         }
         memcpy(a, tmp, (size_t)n * sizeof *a);
+        if (!(n >= PACE_FORCE_MIN ? pace_now(pc) : pace(pc))) return false;
     }
-}
-
-static bool sort_u32(uint32_t *a, uint32_t n, u32_cmp_t cmp, const void *ctx) {
-    if (n < 2) return true;
-    uint32_t *tmp = core_malloc((size_t)n * sizeof *tmp);
-    if (!tmp) return false;
-    merge_pass(a, tmp, n, cmp, ctx);
-    core_free(tmp);
     return true;
 }
 
+// False when memory is short or the scan was cancelled (pc->cancelled tells which).
+static bool sort_u32(uint32_t *a, uint32_t n, u32_cmp_t cmp, const void *ctx, pace_t *pc) {
+    if (n < 2) return true;
+    uint32_t *tmp = core_malloc((size_t)n * sizeof *tmp);
+    if (!tmp) return false;
+    bool ok = merge_pass(a, tmp, n, cmp, ctx, pc);
+    core_free(tmp);
+    return ok;
+}
+
 // ============================================================ block writer ===
+// Writes through a RAM buffer and appends it to the file when full: the file is open
+// only for that moment, so a scan does not hold FAT file handles between flushes.
+#define BW_BUF (16u * 1024)
+
 typedef struct {
-    FILE *f;
-    uint32_t len;        // payload bytes written
+    char path[CORE_PATH_MAX];
+    uint8_t *buf;
+    uint32_t blen;       // bytes waiting in buf
+    uint32_t len;        // payload bytes written (buffered included)
     uint32_t block_crc;  // CRC of the unfinished block
     uint32_t *crcs;
     uint32_t ncrc, cap;
-    bool err;
+    bool open, err;
 } bw_t;
 
 static bool bw_open(bw_t *w, const char *path) {
     memset(w, 0, sizeof *w);
-    w->f = fopen(path, "wb");
-    if (!w->f) return false;
+    w->err = true;
+    if (core_strlcpy(w->path, path, sizeof w->path) >= sizeof w->path || !(w->buf = core_malloc(BW_BUF))) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
     static const uint8_t zero[LIB_HDR_SIZE];
-    if (fwrite(zero, 1, sizeof zero, w->f) != sizeof zero) w->err = true;
+    w->err = fwrite(zero, 1, sizeof zero, f) != sizeof zero;
+    if (fclose(f) != 0) w->err = true;
+    w->open = true;
     return !w->err;
+}
+
+static void bw_flush(bw_t *w) {
+    if (w->err || !w->blen) return;
+    FILE *f = fopen(w->path, "ab");
+    if (!f || fwrite(w->buf, 1, w->blen, f) != w->blen) w->err = true;
+    if (f && fclose(f) != 0) w->err = true;
+    w->blen = 0;
 }
 
 static void bw_push_crc(bw_t *w) {
@@ -90,23 +158,36 @@ static void bw_write(bw_t *w, const void *data, size_t len) {
         left -= n;
         if (w->len % LIB_BLOCK == 0) bw_push_crc(w);
     }
-    if (fwrite(data, 1, len, w->f) != len) w->err = true;
+    p = data;
+    for (left = len; left && !w->err;) {
+        size_t n = CORE_MIN(left, (size_t)(BW_BUF - w->blen));
+        memcpy(w->buf + w->blen, p, n);
+        w->blen += (uint32_t)n;
+        p += n;
+        left -= n;
+        if (w->blen == BW_BUF) bw_flush(w);
+    }
 }
 
 static int bw_finish(bw_t *w, int kind, uint32_t gen, uint32_t count) {
-    if (!w->f) return CORE_EIO;
+    if (!w->open) return CORE_EIO;
+    w->open = false;
     if (w->len % LIB_BLOCK) bw_push_crc(w);
+    bw_flush(w);
+    core_free(w->buf);
+    w->buf = NULL;
     db_hdr_t h = {LIB_MAGIC, LIB_VERSION, (uint16_t)kind, gen, count, w->len, 0, {0, 0}};
-    if (!w->err && (fseek(w->f, 0, SEEK_SET) != 0 || fwrite(&h, 1, sizeof h, w->f) != sizeof h)) w->err = true;
-    if (!w->err && lfs_fsync(w->f) != CORE_OK) w->err = true;
-    if (fclose(w->f) != 0) w->err = true;
-    w->f = NULL;
+    FILE *f = w->err ? NULL : fopen(w->path, "r+b");
+    if (!f || fwrite(&h, 1, sizeof h, f) != sizeof h || lfs_fsync(f) != CORE_OK) w->err = true;
+    if (f && fclose(f) != 0) w->err = true;
     return w->err ? CORE_EIO : CORE_OK;
 }
 
+// Frees the writer (the caller removes its file).
 static void bw_abort(bw_t *w) {
-    if (w->f) fclose(w->f);
-    w->f = NULL;
+    w->open = false;
+    core_free(w->buf);
+    w->buf = NULL;
     core_free(w->crcs);
     w->crcs = NULL;
 }
@@ -120,7 +201,7 @@ typedef struct {
 static int write_crc_file(const library_t *lib, int kind, uint32_t gen, uint32_t count, const part_t *parts,
                           int nparts) {
     char path[CORE_PATH_MAX];
-    if (lib_db_path(lib, true, kind, path, sizeof path)) return CORE_EINVAL;
+    if (lib_db_path(lib, gen, kind, path, sizeof path)) return CORE_EINVAL;
     uint32_t crc = 0;
     uint64_t total = 0;
     for (int i = 0; i < nparts; i++) {
@@ -179,8 +260,9 @@ typedef struct {
 
 typedef struct {
     library_t *lib;
-    uint32_t gen;
+    uint32_t gen, seq;
     collate_opts_t sort_opts;
+    pace_t pace;
     bw_t rec, str;
     uint32_t last_dir, last_artist, last_composer;  // offsets of the previous values (dedup)
     char last_dir_s[CORE_PATH_MAX], last_artist_s[TAG_TEXT_MAX], last_composer_s[TAG_TEXT_MAX];
@@ -196,6 +278,8 @@ typedef struct {
     uint32_t keys_len, keys_cap;
     uint64_t *pairs;  // (genre bid << 32 | album bid) + 1, open addressing
     uint32_t pairs_mask, n_pairs;
+    uint32_t *idmap;  // old track id -> new track id (LIB_ID_NONE: not in the new index)
+    uint32_t idmap_n;
     bool oom, full_warned;
 } build_t;
 
@@ -385,8 +469,9 @@ static uint32_t str_add_dedup(build_t *b, const char *s, char *last_s, size_t ca
 }
 
 
+// rec_flags: REC_F_RETRY when the tags could not be read (the record is parsed again).
 static void build_add(build_t *b, const char *dir, const char *name, const track_tags_t *t, uint32_t size,
-                      uint32_t mtime, bool folder_book) {
+                      uint32_t mtime, bool folder_book, uint8_t rec_flags) {
     if (b->oom) return;
     if (b->n_tracks >= LIB_MAX_TRACKS) {
         if (!b->full_warned) CORE_LOGW(TAG, "more than %u tracks: the rest is not indexed", (unsigned)LIB_MAX_TRACKS);
@@ -446,7 +531,7 @@ static void build_add(build_t *b, const char *dir, const char *name, const track
     r.bits = t->bits;
     r.channels = t->channels;
     r.codec = (uint8_t)t->codec;
-    r.flags = t->is_audiobook_hint ? REC_F_BOOK_HINT : 0;
+    r.flags = (uint8_t)((t->is_audiobook_hint ? REC_F_BOOK_HINT : 0) | rec_flags);
     bw_write(&b->rec, &r, sizeof r);
 
     uint8_t key[LIB_TITLE_KEY_MAX];
@@ -482,6 +567,7 @@ static void build_reserve(build_t *b, uint32_t files) {
 static void build_free(build_t *b) {
     bw_abort(&b->rec);
     bw_abort(&b->str);
+    core_free(b->idmap);
     core_free(b->artists);
     core_free(b->genres);
     core_free(b->albums);
@@ -614,7 +700,8 @@ static uint32_t music_tracks_of(const build_t *b, const db_album_t *albums, cons
 }
 
 // Finish the build in stages: each view is written and freed before the next one is
-// built, so the peak is the per-track build data plus two uint32 arrays per track.
+// built, so the peak is the per-track build data plus two uint32 arrays per track. Sorts
+// pace themselves; between the stages the scan yields and may be cancelled (CORE_EAGAIN).
 static int build_finish(build_t *b) {
     library_t *lib = b->lib;
     const uint32_t nt = b->n_tracks, na = b->n_albums, nr = b->n_artists, ng = b->n_genres, gen = b->gen;
@@ -652,7 +739,7 @@ static int build_finish(build_t *b) {
     albums = core_calloc(na ? na : 1, sizeof *albums);
     if (!artist_order || !artist_id || !album_order || !album_id || !artists || !albums) goto out;
     for (uint32_t i = 0; i < nr; i++) artist_order[i] = i;
-    if (!sort_u32(artist_order, nr, cmp_artist, &sc)) goto out;
+    if (!sort_u32(artist_order, nr, cmp_artist, &sc, &b->pace)) goto out;
     for (uint32_t i = 0; i < nr; i++) {
         artist_id[artist_order[i]] = i;
         artists[i].name = b->artists[artist_order[i]].sp.name;
@@ -660,7 +747,7 @@ static int build_finish(build_t *b) {
     }
     sc.artist_id = artist_id;
     for (uint32_t i = 0; i < na; i++) album_order[i] = i;
-    if (!sort_u32(album_order, na, cmp_album, &sc)) goto out;
+    if (!sort_u32(album_order, na, cmp_album, &sc, &b->pace)) goto out;
     for (uint32_t i = 0; i < na; i++) {
         const b_album_t *src = &b->albums[album_order[i]];
         album_id[album_order[i]] = i;
@@ -672,11 +759,12 @@ static int build_finish(build_t *b) {
         if (!(src->flags & ALB_F_BOOK)) music_albums++;
     }
     sc.album_id = album_id;
+    if (!pace_now(&b->pace)) goto out;
 
     // 2. All tracks in album order: album and artist ranges, albtrk.idx.
     if (!(view = alloc_u32(nt))) goto out;
     for (uint32_t i = 0; i < nt; i++) view[i] = i;
-    if (!sort_u32(view, nt, cmp_track_album, &sc)) goto out;
+    if (!sort_u32(view, nt, cmp_track_album, &sc, &b->pace)) goto out;
     for (uint32_t i = 0; i < nt; i++) {
         uint32_t a = album_id[b->tracks[view[i]].album];
         if (!albums[a].track_count) albums[a].track_first = i;
@@ -698,10 +786,11 @@ static int build_finish(build_t *b) {
     }
     if ((result = write_view(lib, DBF_V_ALBTRK, gen, view, nt, NULL, 0)) != CORE_OK) goto out;
     result = CORE_ENOMEM;
+    if (!pace_now(&b->pace)) goto out;
 
     // 3. TRACKS view (music only, by title) with the letter jump table.
     music_tracks_of(b, albums, album_id, view);
-    if (!sort_u32(view, music_tracks, cmp_track_title, &sc)) goto out;
+    if (!sort_u32(view, music_tracks, cmp_track_title, &sc, &b->pace)) goto out;
     for (uint32_t i = 0; i < music_tracks; i++) {
         const uint8_t *k = b->keys + b->tracks[view[i]].key;
         uint32_t rank = key_rank(k + 1, k[0]);
@@ -714,12 +803,14 @@ static int build_finish(build_t *b) {
     result = CORE_ENOMEM;
     core_free(b->keys);  // the sort keys are not needed any more
     b->keys = NULL;
+    if (!pace_now(&b->pace)) goto out;
 
     // 4. RECENT view (music only, newest first).
     music_tracks_of(b, albums, album_id, view);
-    if (!sort_u32(view, music_tracks, cmp_track_recent, &sc)) goto out;
+    if (!sort_u32(view, music_tracks, cmp_track_recent, &sc, &b->pace)) goto out;
     if ((result = write_view(lib, DBF_V_RECENT, gen, view, music_tracks, NULL, 0)) != CORE_OK) goto out;
     result = CORE_ENOMEM;
+    if (!pace_now(&b->pace)) goto out;
 
     // 5. ALBUMS / AUDIOBOOKS by title, genres and their albums.
     valbums = alloc_u32(music_albums);
@@ -732,14 +823,14 @@ static int build_finish(build_t *b) {
     for (uint32_t i = 0; i < music_albums; i++) valbums[i] = i;
     for (uint32_t i = music_albums; i < na; i++) vbooks[i - music_albums] = i;
     tc = (title_ctx_t){b, &lib->opts, albums};
-    if (!sort_u32(valbums, music_albums, cmp_album_title, &tc) ||
-        !sort_u32(vbooks, na - music_albums, cmp_album_title, &tc)) {
+    if (!sort_u32(valbums, music_albums, cmp_album_title, &tc, &b->pace) ||
+        !sort_u32(vbooks, na - music_albums, cmp_album_title, &tc, &b->pace)) {
         goto out;
     }
     for (uint32_t i = 0; i < music_albums; i++) title_rank[valbums[i]] = i;
     for (uint32_t i = 0; i < na - music_albums; i++) title_rank[vbooks[i]] = i;
     for (uint32_t i = 0; i < ng; i++) genre_order[i] = i;
-    if (!sort_u32(genre_order, ng, cmp_genre, &sc)) goto out;
+    if (!sort_u32(genre_order, ng, cmp_genre, &sc, &b->pace)) goto out;
     for (uint32_t i = 0; i < ng; i++) {
         genre_id[genre_order[i]] = i;
         genres[i].name = b->genres[genre_order[i]].sp.name;
@@ -761,7 +852,7 @@ static int build_finish(build_t *b) {
     core_free(b->pairs);
     b->pairs = NULL;
     pc = (pair_ctx_t){pairs, title_rank};
-    if (!sort_u32(pair_idx, n_gal, cmp_pair, &pc) || !(galbums = alloc_u32(n_gal))) goto out;
+    if (!sort_u32(pair_idx, n_gal, cmp_pair, &pc, &b->pace) || !(galbums = alloc_u32(n_gal))) goto out;
     for (uint32_t i = 0; i < n_gal; i++) {
         uint64_t v = pairs[pair_idx[i]];
         db_genre_t *g = &genres[v >> 32];
@@ -776,16 +867,17 @@ static int build_finish(build_t *b) {
         goto out;
     }
     result = CORE_ENOMEM;
+    if (!pace_now(&b->pace)) goto out;
 
     // 6. files.bin: (path hash, id) in hash order, streamed; fence = first hash per block.
     for (uint32_t i = 0; i < nt; i++) view[i] = i;
-    if (!sort_u32(view, nt, cmp_file_ent, b->tracks)) goto out;
+    if (!sort_u32(view, nt, cmp_file_ent, b->tracks, &b->pace)) goto out;
     file_blocks = (uint32_t)(((uint64_t)nt * sizeof(db_file_ent_t) + LIB_BLOCK - 1) / LIB_BLOCK);
     if (!(fence = alloc_u32(file_blocks))) goto out;
     {
         char path[CORE_PATH_MAX];
         result = CORE_EIO;
-        if (lib_db_path(lib, true, DBF_FILES, path, sizeof path) || !bw_open(&fw, path)) goto out;
+        if (lib_db_path(lib, gen, DBF_FILES, path, sizeof path) || !bw_open(&fw, path)) goto out;
         for (uint32_t i = 0; i < nt; i++) {
             db_file_ent_t e = {b->tracks[view[i]].path_hash, view[i]};
             if (i % DB_FILES_PER_BLOCK == 0) fence[i / DB_FILES_PER_BLOCK] = e.hash;
@@ -824,6 +916,7 @@ static int build_finish(build_t *b) {
         info.crc_blocks[DBF_TRACKS] = b->rec.ncrc;
         info.crc_blocks[DBF_STRINGS] = b->str.ncrc;
         info.crc_blocks[DBF_FILES] = fw.ncrc;
+        info.seq = b->seq;
         const part_t ip[] = {
             {&info, sizeof info},
             {b->rec.crcs, (size_t)b->rec.ncrc * 4},
@@ -835,6 +928,7 @@ static int build_finish(build_t *b) {
     }
     result = CORE_OK;
 out:
+    if (result != CORE_OK && b->pace.cancelled) result = CORE_EAGAIN;
     bw_abort(&fw);
     core_free(artist_order);
     core_free(artist_id);
@@ -890,9 +984,12 @@ static bool is_audio_name(const char *name) {
 
 // List one directory: sub-folders and audio files, each group in collation order.
 // Files are stat'ed right after readdir (served from the FAT directory cache).
-static int dl_read(const char *path, dirlist_t *files, dirlist_t *dirs, bool want_stat, const char *skip_dir) {
+// CORE_ENOTFOUND: the folder is gone; CORE_EIO: it could not be read (completely).
+static int dl_read(const char *path, dirlist_t *files, dirlist_t *dirs, bool want_stat, const char *skip_dir,
+                   pace_t *pc) {
+    errno = 0;
     lfs_dir_t *d = lfs_opendir(path);
-    if (!d) return CORE_EIO;
+    if (!d) return errno == ENOENT || errno == ENOTDIR ? CORE_ENOTFOUND : CORE_EIO;
     lfs_dirent_t de;
     char full[CORE_PATH_MAX];
     uint32_t seen = 0;
@@ -931,7 +1028,9 @@ static int dl_read(const char *path, dirlist_t *files, dirlist_t *dirs, bool wan
         memcpy(dst->pool + dst->len, de.name, nl);
         dst->len += (uint32_t)nl;
     }
+    const bool failed = lfs_dir_failed(d);
     lfs_closedir(d);
+    if (failed) return CORE_EIO;
     if (seen > SCAN_DIR_MAX_ENTRIES) {
         CORE_LOGW(TAG, "%s: only the first %d entries are indexed", path, SCAN_DIR_MAX_ENTRIES);
     }
@@ -947,12 +1046,12 @@ static int dl_read(const char *path, dirlist_t *files, dirlist_t *dirs, bool wan
             return CORE_ENOMEM;
         }
         for (uint32_t i = 0; i < l->n; i++) idx[i] = i;
-        bool ok = sort_u32(idx, l->n, dl_cmp, l);
+        bool ok = sort_u32(idx, l->n, dl_cmp, l, pc);
         for (uint32_t i = 0; ok && i < l->n; i++) sorted[i] = l->e[idx[i]];
         if (ok) memcpy(l->e, sorted, sizeof *sorted * l->n);
         core_free(idx);
         core_free(sorted);
-        if (!ok) return CORE_ENOMEM;
+        if (!ok) return pc && pc->cancelled ? CORE_EAGAIN : CORE_ENOMEM;
     }
     return CORE_OK;
 }
@@ -981,7 +1080,7 @@ typedef struct {
     lib_scan_cb_t cb;
     void *user;
     lib_scan_progress_t prog;
-    uint32_t reused;
+    uint32_t reused, retry;
     track_tags_t *tags;
     char skip_dir[CORE_PATH_MAX];
 } scan_t;
@@ -1020,30 +1119,104 @@ static bool old_tags(library_t *lib, const db_rec_t *rec, track_tags_t *t) {
     return true;
 }
 
+// Stream wrapper that notices read errors: a parser stops at one like at the end of the
+// file and keeps what it found, which is not what the index should keep for good.
+typedef struct {
+    core_stream_t *s;
+    bool io_error;
+} watch_t;
+
+static int32_t watch_read(void *c, void *buf, size_t len) {
+    watch_t *w = c;
+    int32_t n = core_stream_read(w->s, buf, len);
+    if (n < 0 && n != CORE_EOF) w->io_error = true;
+    return n;
+}
+
+static int watch_seek(void *c, int64_t off, int whence) {
+    watch_t *w = c;
+    int r = core_stream_seek(w->s, off, whence);
+    if (r == CORE_EIO) w->io_error = true;
+    return r;
+}
+
+static int64_t watch_tell(void *c) { return core_stream_tell(((watch_t *)c)->s); }
+static int64_t watch_size(void *c) { return core_stream_size(((watch_t *)c)->s); }
+static void watch_close(void *c) { core_stream_close(((watch_t *)c)->s); }
+
+static const core_stream_ops_t s_watch_ops = {watch_read, watch_seek, watch_tell, watch_size, watch_close};
+
+// tags_read_file() that tells transient failures (read errors, no memory, no free file
+// handle) from files that are gone (CORE_ENOTFOUND) or simply have no usable tags.
+static int scan_read_tags(const char *path, track_tags_t *t, bool *transient) {
+    *transient = false;
+    tags_clear(t);
+    t->codec = codec_from_extension(core_path_ext(path));
+    errno = 0;
+    core_stream_t *fs = core_stream_open_file(path, 8 * 1024);
+    if (!fs) {
+        const int e = errno;
+        if (e == ENOENT || e == ENOTDIR) return CORE_ENOTFOUND;
+        *transient = true;
+        return e == ENOMEM ? CORE_ENOMEM : CORE_EIO;
+    }
+    watch_t w = {fs, false};
+    core_stream_t *s = core_stream_create(&s_watch_ops, &w);  // closes fs on failure
+    if (!s) {
+        *transient = true;
+        return CORE_ENOMEM;
+    }
+    int r = tags_read_stream(s, path, t);
+    core_stream_close(s);
+    if (w.io_error || r == CORE_EIO || r == CORE_ENOMEM) *transient = true;
+    return r;
+}
+
 static void scan_file(scan_t *sc, const char *dir, const char *name, uint32_t size, uint32_t mtime, bool book) {
     library_t *lib = sc->lib;
     if (lib->throttle) lib->throttle(lib->throttle_user);
+    sc->b.pace.last_ms = core_now_ms();
     char path[CORE_PATH_MAX];
     if (core_path_join(path, sizeof path, dir, name) != CORE_OK) return;
     sc->prog.files_seen++;
     bool reused = false;
+    uint8_t rec_flags = 0;
     // The old record is looked up even for a full rebuild, to report added vs updated.
     core_mutex_lock(lib->mutex);
     db_rec_t rec;
     uint32_t old_id = lib_find_path_locked(lib, path, &rec);
-    if (!sc->full && old_id != LIB_ID_NONE && rec.file_size == size && rec.mtime == mtime) {
+    if (!sc->full && old_id != LIB_ID_NONE && rec.file_size == size && rec.mtime == mtime &&
+        !(rec.flags & REC_F_RETRY)) {
         reused = old_tags(lib, &rec, sc->tags);
     }
     core_mutex_unlock(lib->mutex);
     if (reused) {
         sc->reused++;
     } else {
-        int r = tags_read_file(path, sc->tags);
-        if (r != CORE_OK) CORE_LOGD(TAG, "%s: tags: %s", path, core_err_name(r));
+        bool transient;
+        int r = scan_read_tags(path, sc->tags, &transient);
+        if (r == CORE_ENOTFOUND && !transient) return;  // gone since the folder was listed
+        if (transient) {
+            // Card or memory trouble, not the file: keep what the old record knew instead of an
+            // empty record, and mark it so the next scan parses the file again.
+            CORE_LOGW(TAG, "%s: tags not readable now (%s), retried by the next scan", path, core_err_name(r));
+            rec_flags = REC_F_RETRY;
+            sc->retry++;
+            if (old_id != LIB_ID_NONE) {
+                core_mutex_lock(lib->mutex);
+                bool kept = old_tags(lib, &rec, sc->tags);
+                core_mutex_unlock(lib->mutex);
+                if (!kept) tags_clear(sc->tags);
+            }
+        } else if (r != CORE_OK) {
+            CORE_LOGD(TAG, "%s: tags: %s", path, core_err_name(r));
+        }
         if (old_id != LIB_ID_NONE) sc->prog.tracks_updated++;
         else sc->prog.tracks_added++;
     }
-    build_add(&sc->b, dir, name, sc->tags, size, mtime, book);
+    const uint32_t new_id = sc->b.n_tracks;
+    build_add(&sc->b, dir, name, sc->tags, size, mtime, book, rec_flags);
+    if (old_id < sc->b.idmap_n && sc->b.n_tracks == new_id + 1) sc->b.idmap[old_id] = new_id;
     if (sc->cb) {
         sc->prog.current_path = path;
         if (!sc->cb(&sc->prog, sc->user)) sc->cancelled = true;
@@ -1066,18 +1239,28 @@ static int walk(scan_t *sc) {
         frame_t *f = &st[depth];
         if (!entered) {
             entered = true;
-            // Pass 1 touches the card too: yield to the audio reader once per folder.
-            if (sc->counting && sc->lib->throttle) sc->lib->throttle(sc->lib->throttle_user);
+            // Pass 1 touches the card too: yield to the audio reader once per folder, and see
+            // a cancel (pass 2 sees it after every file).
+            if (sc->counting && !pace_now(&sc->b.pace)) {
+                sc->cancelled = true;
+                break;
+            }
             memset(&files, 0, sizeof files);
-            int r = dl_read(f->path, &files, &f->dirs, !sc->counting, sc->skip_dir);
-            if (r == CORE_ENOMEM || (r != CORE_OK && depth == 0)) {
-                // No music root (card removed, not mounted): keep the old index.
-                if (r != CORE_ENOMEM) CORE_LOGW(TAG, "cannot read the music folder %s", f->path);
-                result = r;
+            int r = dl_read(f->path, &files, &f->dirs, !sc->counting, sc->skip_dir, &sc->b.pace);
+            if (r == CORE_EAGAIN) {
+                sc->cancelled = true;
                 dl_free(&files);
                 break;
             }
-            if (r != CORE_OK) CORE_LOGW(TAG, "cannot read folder %s", f->path);
+            if (r == CORE_ENOMEM || r == CORE_EIO || (r != CORE_OK && depth == 0)) {
+                // No music root (card removed, not mounted), or a folder that cannot be read
+                // now: keep the old index rather than commit one without that subtree.
+                if (r != CORE_ENOMEM) CORE_LOGW(TAG, "cannot read the folder %s: index not updated", f->path);
+                result = r == CORE_ENOTFOUND ? CORE_EIO : r;
+                dl_free(&files);
+                break;
+            }
+            if (r != CORE_OK) CORE_LOGW(TAG, "folder %s is gone", f->path);
             for (uint32_t i = 0; i < files.n && !sc->cancelled && !sc->b.oom; i++) {
                 if (sc->counting) {
                     sc->prog.files_total++;
@@ -1111,11 +1294,10 @@ static int walk(scan_t *sc) {
 int lib_scan_run(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user) {
     uint32_t t0 = core_now_ms();
     char path[CORE_PATH_MAX];
-    if ((size_t)snprintf(path, sizeof path, "%s/tmp", lib->db_dir) >= sizeof path || lfs_mkdirs(path) != CORE_OK) {
-        CORE_LOGE(TAG, "cannot create %s", path);
+    if (lfs_mkdirs(lib->db_dir) != CORE_OK) {
+        CORE_LOGE(TAG, "cannot create %s", lib->db_dir);
         return CORE_EIO;
     }
-    lib_remove_tmp(lib);
     scan_t *sc = core_calloc(1, sizeof *sc);
     track_tags_t *tags = core_malloc(sizeof *tags);
     if (!sc || !tags) {
@@ -1132,17 +1314,30 @@ int lib_scan_run(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user
     build_t *b = &sc->b;
     b->lib = lib;
     b->sort_opts = lib->opts;
+    b->pace = (pace_t){lib, cb, user, &sc->prog, core_now_ms(), 0, false, false};
     core_mutex_lock(lib->mutex);
     uint32_t old_gen = lib->snap.generation;
     uint32_t old_tracks = lib->snap.loaded ? lib->snap.info.tracks : 0;
+    b->seq = (lib->snap.loaded ? lib->snap.info.seq : 0) + 1;
     if (lib->snap.corrupt) sc->full = true;  // damaged blocks: do not trust old records
     core_mutex_unlock(lib->mutex);
+    // Leftovers of an interrupted build (and the old layout) go first.
+    lib_remove_other_gens(lib, old_gen);
     b->gen = (old_gen + 1) ^ (core_now_ms() << 12);
     if (!b->gen || b->gen == old_gen) b->gen = old_gen + 1 ? old_gen + 1 : 1;
 
     int r = CORE_OK;
-    if (lib_db_path(lib, true, DBF_TRACKS, path, sizeof path) || !bw_open(&b->rec, path)) r = CORE_EIO;
-    if (!r && (lib_db_path(lib, true, DBF_STRINGS, path, sizeof path) || !bw_open(&b->str, path))) r = CORE_EIO;
+    if (old_tracks) {
+        b->idmap = core_malloc((size_t)old_tracks * sizeof *b->idmap);
+        if (b->idmap) {
+            memset(b->idmap, 0xFF, (size_t)old_tracks * sizeof *b->idmap);  // LIB_ID_NONE
+            b->idmap_n = old_tracks;
+        } else {
+            CORE_LOGW(TAG, "no memory for the id map: ids held elsewhere cannot follow this scan");
+        }
+    }
+    if (!r && (lib_db_path(lib, b->gen, DBF_TRACKS, path, sizeof path) || !bw_open(&b->rec, path))) r = CORE_EIO;
+    if (!r && (lib_db_path(lib, b->gen, DBF_STRINGS, path, sizeof path) || !bw_open(&b->str, path))) r = CORE_EIO;
     if (!r) {
         // Pool offset 0 is the empty string in both pools.
         uint8_t zero = 0;
@@ -1157,12 +1352,17 @@ int lib_scan_run(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user
         }
     }
     if (!r) {
-        sc->counting = true;
+        sc->counting = b->pace.counting = true;
         r = walk(sc);
-        sc->counting = false;
+        sc->counting = b->pace.counting = false;
     }
+    if (!r && sc->cancelled) r = CORE_EAGAIN;
     if (!r) build_reserve(b, sc->prog.files_total);
+    // Every file is looked up in the old snapshot: files.bin in RAM spares the card a random
+    // block read per file (and the block cache for the records and strings).
+    if (!r) lib_files_mem(lib, true);
     if (!r) r = walk(sc);
+    lib_files_mem(lib, false);
     if (!r && sc->cancelled) r = CORE_EAGAIN;
     if (!r && (b->rec.err || b->str.err)) r = CORE_EIO;
     if (!r) {
@@ -1170,15 +1370,22 @@ int lib_scan_run(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user
         sc->prog.tracks_removed = old_tracks > kept ? old_tracks - kept : 0;
         r = build_finish(b);
     }
+    uint32_t *idmap = b->idmap, idmap_n = old_tracks;
+    b->idmap = NULL;
+    const uint32_t gen = b->gen, seq = b->seq;
     build_free(b);
-    if (!r) r = lib_commit_tmp(lib);
+    if (!r) {
+        r = lib_commit(lib, gen, seq, idmap, idmap_n);  // takes idmap
+    } else {
+        core_free(idmap);
+    }
     if (r) {
-        lib_remove_tmp(lib);
+        lib_remove_gen(lib, gen);
         CORE_LOGW(TAG, "scan stopped: %s", core_err_name(r));
     } else {
-        CORE_LOGI(TAG, "scan done in %u ms: %u files, %u added, %u updated, %u removed",
+        CORE_LOGI(TAG, "scan done in %u ms: %u files, %u added, %u updated, %u removed, %u to retry",
                   (unsigned)(core_now_ms() - t0), (unsigned)sc->prog.files_seen, (unsigned)sc->prog.tracks_added,
-                  (unsigned)sc->prog.tracks_updated, (unsigned)sc->prog.tracks_removed);
+                  (unsigned)sc->prog.tracks_updated, (unsigned)sc->prog.tracks_removed, (unsigned)sc->retry);
         if (cb) {
             sc->prog.current_path = "";
             cb(&sc->prog, user);

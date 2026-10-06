@@ -539,6 +539,50 @@ TEST(wifi_helpers) {
     CHECK_EQ_INT(strlen(d), 8);
 }
 
+static uint32_t lcg_rng(void *user) {
+    uint64_t *s = user;
+    *s = *s * 6364136223846793005ull + 1442695040888963407ull;
+    return (uint32_t)(*s >> 32);
+}
+
+static uint32_t top_rng(void *user) {
+    // 2^32 - 1 is above the acceptance limit for 33 symbols (2^32 % 33 = 4): skipped.
+    uint32_t *i = user;
+    return (*i)++ % 2 == 0 ? UINT32_MAX : 34u;
+}
+
+TEST(ap_passphrase) {
+    const size_t k = strlen(NET_AP_PASS_ALPHABET);
+    CHECK_EQ_INT(k, 33);
+    // No look-alikes, no duplicates.
+    CHECK(!strpbrk(NET_AP_PASS_ALPHABET, "ilo"));
+    const char *alpha = NET_AP_PASS_ALPHABET;
+    for (size_t i = 0; i < k; i++) CHECK(!strchr(&alpha[i + 1], alpha[i]));
+    char pass[NET_AP_PASS_LEN + 1];
+    uint64_t seed = 42;
+    net_random_chars(pass, NET_AP_PASS_LEN, NET_AP_PASS_ALPHABET, lcg_rng, &seed);
+    CHECK_EQ_INT(strlen(pass), NET_AP_PASS_LEN);
+    CHECK(net_wpa_pass_valid(pass));
+    for (size_t i = 0; i < NET_AP_PASS_LEN; i++) CHECK(strchr(NET_AP_PASS_ALPHABET, pass[i]) != NULL);
+    // Rejection sampling: the value above the limit is skipped, 34 % 33 = 1 -> 'b'.
+    uint32_t idx = 0;
+    char two[3];
+    net_random_chars(two, 2, NET_AP_PASS_ALPHABET, top_rng, &idx);
+    CHECK_STR(two, "bb");
+    CHECK_EQ_INT(idx, 4);
+    // Every symbol shows up, roughly evenly.
+    uint32_t count[64] = {0};
+    char big[3301];
+    net_random_chars(big, 3300, NET_AP_PASS_ALPHABET, lcg_rng, &seed);
+    for (size_t i = 0; i < 3300; i++) count[strchr(alpha, big[i]) - alpha]++;
+    for (size_t i = 0; i < k; i++) CHECK(count[i] > 50 && count[i] < 150);
+    // Degenerate input.
+    char e[4] = "xyz";
+    net_random_chars(e, 3, "", lcg_rng, &seed);
+    CHECK_STR(e, "");
+    net_random_chars(NULL, 3, NET_AP_PASS_ALPHABET, lcg_rng, &seed);  // no crash
+}
+
 // ================================================================ file ops ====
 
 static char g_root[CORE_PATH_MAX];
@@ -1044,6 +1088,6 @@ TEST(clock_helpers) {
 TEST_MAIN(RUN(json_writer_buffer) RUN(json_writer_streaming) RUN(json_writer_errors) RUN(json_parse_types)
               RUN(json_parse_escapes) RUN(json_parse_rejects) RUN(json_value_helpers) RUN(url_decode) RUN(query_get)
                   RUN(path_resolve) RUN(path_helpers) RUN(content_disposition) RUN(mime_types) RUN(origin_check) RUN(host_check)
-                      RUN(wifi_helpers) RUN(fs_list_sort) RUN(fs_mkdirs_rmtree) RUN(fs_rename_replace_atomic)
+                      RUN(wifi_helpers) RUN(ap_passphrase) RUN(fs_list_sort) RUN(fs_mkdirs_rmtree) RUN(fs_rename_replace_atomic)
                           RUN(fs_receive) RUN(settings_apply) RUN(settings_eq_file) RUN(eq_select)
                               RUN(clock_helpers))

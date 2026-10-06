@@ -84,8 +84,16 @@ bool net_wpa_pass_valid(const char *pass);
 // Access point name "<device_name>-XXXX" (last two MAC bytes, upper-case hex), with
 // the device name shortened so the SSID fits 32 bytes. Empty name -> "player".
 void net_ap_ssid(const char *device_name, const uint8_t mac[6], char *out, size_t out_size);
-// n random decimal digits (uniform, rejection sampling) + terminator; out needs n + 1.
+// n random characters of alphabet (each equally likely, rejection sampling) + terminator;
+// out needs n + 1. An empty alphabet gives "".
+void net_random_chars(char *out, size_t n, const char *alphabet, uint32_t (*rng)(void *user), void *user);
+// n random decimal digits (net_random_chars with "0123456789").
 void net_random_digits(char *out, size_t n, uint32_t (*rng)(void *user), void *user);
+// Access point passphrases: lower-case letters without i, l and o, and the digits (33
+// symbols, nothing to confuse when typed from the screen). 12 of them are 60 bits: a captured
+// WPA2 handshake cannot be cracked offline, unlike 8 digits (10^8 tries, minutes on a GPU).
+#define NET_AP_PASS_ALPHABET "abcdefghjkmnpqrstuvwxyz0123456789"
+#define NET_AP_PASS_LEN 12
 
 // ------------------------------------------------------------------ clock ----
 // POST /api/time: the browser tells the player the time, so scrobble timestamps are real

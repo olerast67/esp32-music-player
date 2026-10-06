@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // UI text helpers: strings, plurals, numbers, durations, UTF-8, index letters,
-// ellipsis and word wrap with the real fonts.
+// ellipsis and word wrap with the real fonts, contrast of the theme colours.
+#include <math.h>
 #include <stdlib.h>
 
 #include "lvgl.h"
@@ -319,6 +320,44 @@ TEST(themes) {
     CHECK_EQ_INT(theme()->id, THEME_DARK);
 }
 
+// WCAG 2 relative luminance and contrast ratio (times 100).
+static double srgb_lin(uint8_t c) {
+    double v = c / 255.0;
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+static double rel_lum(lv_color_t c) {
+    return 0.2126 * srgb_lin(c.red) + 0.7152 * srgb_lin(c.green) + 0.0722 * srgb_lin(c.blue);
+}
+
+static int contrast100(lv_color_t a, lv_color_t b) {
+    double la = rel_lum(a), lb = rel_lum(b);
+    if (la < lb) {
+        double t = la;
+        la = lb;
+        lb = t;
+    }
+    return (int)((la + 0.05) / (lb + 0.05) * 100.0);
+}
+
+TEST(theme_contrast) {
+    // All text colours are used for 12-16 px text on bg and surface (status bar, sheets):
+    // 4.5:1 at least in every theme, including the selected row (on_accent on accent).
+    for (int i = 0; i < 3; i++) {
+        theme_set((ui_theme_t)i);
+        const ui_theme_colors_t *t = theme();
+        const lv_color_t fg[] = {t->text, t->text_dim, t->accent, t->good, t->warn};
+        for (size_t k = 0; k < CORE_ARRAY_SIZE(fg); k++) {
+            int on_bg = contrast100(fg[k], t->bg), on_surface = contrast100(fg[k], t->surface);
+            if (on_bg < 450 || on_surface < 450) printf("  theme %d colour %u: %d / %d\n", i, (unsigned)k, on_bg, on_surface);
+            CHECK(on_bg >= 450);
+            CHECK(on_surface >= 450);
+        }
+        CHECK(contrast100(t->on_accent, t->accent) >= 450);
+    }
+    theme_set(THEME_DARK);
+}
+
 TEST_MAIN({
     lv_init();
     RUN(all_strings_present);
@@ -335,4 +374,5 @@ TEST_MAIN({
     RUN(number_formats);
     RUN(audio_format_labels);
     RUN(themes);
+    RUN(theme_contrast);
 })

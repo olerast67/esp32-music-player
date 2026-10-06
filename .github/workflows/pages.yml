@@ -11,8 +11,13 @@
 # To enable:
 #   1. Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
 #   2. Settings -> Secrets and variables -> Actions -> Variables: PAGES_ENABLED = true.
+#   3. Settings -> Environments -> github-pages -> Deployment branches and tags: add a tag
+#      rule "v*". Step 1 creates this environment with a rule that lets only the default
+#      branch deploy, while a release runs on its tag (release.yml and the "release" event
+#      alike): without the tag rule the deploy job fails with 'Tag "v0.1.0" is not allowed
+#      to deploy to github-pages due to environment protection rules'.
 # release.yml then calls this workflow after each release. It can also be run by hand
-# (Actions -> Web flasher -> Run workflow) to redeploy the latest release.
+# (Actions -> Web flasher -> Run workflow, on main) to redeploy the latest release.
 # A release published by release.yml does not trigger "release" events for other
 # workflows (GITHUB_TOKEN rule), which is why release.yml calls this file directly.
 name: Web flasher
@@ -66,7 +71,7 @@ jobs:
           echo "Deploying $TAG"
           mkdir -p dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
-            --pattern 'manifest-*.json' --pattern '*-full.bin'
+            --pattern 'manifest-*.json' --pattern '*-full.bin' --pattern '*-licenses.txt'
           python tools/release/make_release.py site --dist dist --out _site
           ls -lR _site
 

@@ -252,8 +252,14 @@ static void handle_picture(id3ctx_t *c, bool v22, const uint8_t *d, size_t len, 
     } else {
         size_t consumed;
         size_t ml = id3_strlen(d + p, len - p, 0, &consumed);
-        if (ml >= 5 && (strstr((const char *)d + p, "jpeg") || strstr((const char *)d + p, "jpg"))) mime_type = 1;
-        else if (ml >= 3 && strstr((const char *)d + p, "png")) mime_type = 2;
+        // The MIME string is not NUL-terminated inside the buffer when it runs to its end:
+        // search a bounded copy.
+        char mime[32];
+        size_t mn = CORE_MIN(ml, sizeof mime - 1);
+        memcpy(mime, d + p, mn);
+        mime[mn] = 0;
+        if (strstr(mime, "jpeg") || strstr(mime, "jpg")) mime_type = 1;
+        else if (strstr(mime, "png")) mime_type = 2;
         p += consumed;
     }
     if (p >= len) return;

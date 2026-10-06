@@ -10,6 +10,11 @@
 //   4. player_cmd_set_sink(new sink) (NULL in Wi-Fi mode), DSP for the new sink, EV_MODE_CHANGED.
 // If Bluetooth or Wi-Fi cannot start (no memory), the player falls back to the wired output
 // so it never ends up silent without a way back.
+//
+// Nothing is freed that another task may still use: a sink the player has not released yet
+// (its loop can block for seconds in a card read) is not destroyed, and Bluetooth does not
+// start while the Wi-Fi teardown still runs (both stacks do not fit in internal RAM). In
+// both cases the switch stays pending and is retried.
 #include <string.h>
 
 #include "app_logic.h"
@@ -26,9 +31,12 @@
 
 static const char *TAG = "mode";
 
-#define RELEASE_WAIT_MS 3000u
+// One audio loop iteration can block for a readahead read (4 s) plus track-boundary file I/O.
+#define RELEASE_WAIT_MS 15000u
+#define RELEASE_WARN_MS 3000u
 #define RELEASE_POLL_MS 20u
 #define NET_RETRY_MS 1000u
+#define SWITCH_RETRY_MS 2000u
 
 static struct {
     const board_config_t *b;
@@ -65,19 +73,24 @@ static void set_sink(audio_sink_t *s) {
     xSemaphoreGive(M.sink_lock);
 }
 
-// Detach the sink from the player and wait until the player closed it.
-static void release_from_player(void) {
+// Detach the sink from the player and wait until the player closed it. False when the
+// player still holds it after RELEASE_WAIT_MS: the caller must not tear the sink down (the
+// audio loop would write into freed memory once its blocked read returns).
+static bool release_from_player(void) {
     player_t *p = app_player();
-    if (!p) return;
+    if (!p) return true;  // no session: nothing plays (the card teardown runs on this task too)
     player_cmd_set_sink(p, NULL);
     audio_task_kick();
-    for (uint32_t t = 0; t < RELEASE_WAIT_MS; t += RELEASE_POLL_MS) {
+    for (uint32_t t = 0;; t += RELEASE_POLL_MS) {
         player_get_status(p, &s_st);
-        if (!s_st.sink_name[0]) return;
+        if (!s_st.sink_name[0]) return true;
+        if (t == RELEASE_WARN_MS) ESP_LOGW(TAG, "the player is slow to release the sink (audio loop blocked?)");
+        if (t >= RELEASE_WAIT_MS) break;
         vTaskDelay(pdMS_TO_TICKS(RELEASE_POLL_MS));
         audio_task_kick();
     }
-    ESP_LOGW(TAG, "the player did not release the sink in %u ms", (unsigned)RELEASE_WAIT_MS);
+    ESP_LOGE(TAG, "the player did not release the sink in %u ms: the output stays up", (unsigned)RELEASE_WAIT_MS);
+    return false;
 }
 
 // ----------------------------------------------------------------- Bluetooth ----
@@ -112,7 +125,18 @@ static void bt_remote(bt_remote_cmd_t cmd, int value, void *user) {
         player_cmd_volume_step(p, -1);
         break;
     case BT_REMOTE_VOLUME_ABS:
-        player_cmd_set_volume_db(p, app_bt_volume_to_db(value));
+        // The headphones changed their own volume (absolute volume): the player follows, and
+        // the sink sends nothing back unless the player limits it.
+        player_cmd_set_volume_db(p, bt_audio_volume_to_db(value));
+        break;
+    case BT_REMOTE_LINK_DOWN:
+        // Headphones off, gone for good (reconnect attempts used up) or never connected:
+        // pause, so the position does not freeze while the player counts as playing (auto
+        // power-off, state saves every 30 s).
+        if (g_app_playing) {
+            player_cmd_pause(p);
+            core_event_post_text(EV_TOAST, 0, app_tr("Наушники не подключены", "No headphones connected"));
+        }
         break;
     }
     audio_task_kick();
@@ -174,7 +198,8 @@ static void wired_down(void) {
 
 // ------------------------------------------------------------------ switching ----
 
-static void teardown(output_mode_t m) {
+// False when the old side is still going down (Wi-Fi teardown): M.up stays set.
+static bool teardown(output_mode_t m) {
     set_sink(NULL);
     switch (m) {
     case OUTPUT_MODE_WIRED:
@@ -184,10 +209,19 @@ static void teardown(output_mode_t m) {
         bt_down();
         break;
     case OUTPUT_MODE_WIFI:
-        net_stop();
+        if (net_stop() != CORE_OK) return false;
         break;
     }
     M.up = false;
+    return true;
+}
+
+// Keep the switch pending and try again after delay_ms.
+static void retry_later(uint32_t delay_ms) {
+    M.pending = true;
+    M.retry_at_ms = app_now_ms() + delay_ms;
+    if (!M.retry_at_ms) M.retry_at_ms = 1;
+    M.busy = false;
 }
 
 typedef enum { UP_OK = 0, UP_FAILED, UP_RETRY } up_result_t;
@@ -225,16 +259,21 @@ static up_result_t bringup(output_mode_t m, audio_sink_t **sink) {
 static void do_switch(output_mode_t target) {
     uint32_t t0 = app_now_ms();
     M.busy = true;
-    release_from_player();
-    if (M.up) teardown(M.cur);
+    if (!release_from_player()) {
+        retry_later(SWITCH_RETRY_MS);
+        return;
+    }
+    if (M.up && !teardown(M.cur)) {
+        ESP_LOGW(TAG, "%s mode is still stopping: %s later", mode_name(M.cur), mode_name(target));
+        retry_later(NET_RETRY_MS);
+        return;
+    }
     audio_sink_t *sink = NULL;
     up_result_t r = bringup(target, &sink);
     if (r == UP_RETRY) {
         M.cur = target;
         M.up = false;
-        M.pending = true;
-        M.retry_at_ms = app_now_ms() + NET_RETRY_MS;
-        M.busy = false;
+        retry_later(NET_RETRY_MS);
         return;
     }
     if (r == UP_FAILED) {
@@ -349,8 +388,9 @@ void mode_shutdown(void) {
         ESP_LOGE(TAG, "mode switch still running at shutdown");
         return;
     }
-    release_from_player();
-    if (M.up) teardown(M.cur);
+    // A sink the player still holds stays as it is: the chip goes to sleep anyway, and
+    // freeing it could crash the audio loop before the state is safe.
+    if (release_from_player() && M.up) teardown(M.cur);
     M.pending = false;
     xSemaphoreGive(M.lock);
 }

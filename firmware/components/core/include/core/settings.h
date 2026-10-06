@@ -68,10 +68,13 @@ typedef struct {
 } settings_t;
 
 void settings_defaults(settings_t *s);
-// Load from file; missing keys get defaults. Returns CORE_OK, or CORE_ENOTFOUND
-// if the file does not exist (s holds defaults then).
+// Load from file; missing keys get defaults. Returns CORE_OK; CORE_ENOTFOUND only when
+// neither the file nor its .tmp exists (s holds defaults: a first boot); CORE_EIO when it
+// exists but could not be read completely (card error, no free file handle). After
+// CORE_EIO s holds the defaults plus what was read: retry later, never save s over the file.
 int settings_load(settings_t *s, const char *path);
-// Save atomically (write tmp + rename). Preserves unknown keys found at load time.
+// Save atomically (write tmp + rename). Preserves unknown keys of the file it replaces;
+// fails (CORE_EIO, file untouched) when that file exists but cannot be read.
 int settings_save(const settings_t *s, const char *path);
 
 // Generic key access for the web interface: "dsp.eq_enabled", "brightness", ...

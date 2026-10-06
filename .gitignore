@@ -13,8 +13,9 @@ firmware/dependencies.lock.bak
 *.pdb
 *.ilk
 
-# Host simulator output
+# Host simulator output (player_sim run with the repo root as output directory)
 host/out/
+/*.png
 
 # Tools
 .venv/

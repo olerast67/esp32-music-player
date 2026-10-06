@@ -2,7 +2,7 @@
 // Portable decisions of the app component, kept free of ESP-IDF so they are tested on the
 // PC (test_host/): firmware version tags and image header checks, the DSP configuration
 // built from the settings, power policies (low battery, auto power-off, CPU boost), scan
-// pacing, path checks for files the UI asks to read, Bluetooth volume mapping.
+// pacing, path checks for files the UI asks to read.
 #pragma once
 
 #include <stdbool.h>
@@ -24,6 +24,18 @@ extern "C" {
 bool app_version_board_tag(const char *version, char *out, size_t out_size);
 // True when version carries exactly board_tag.
 bool app_version_tag_matches(const char *version, const char *board_tag);
+
+// What to do at boot with the running image. Its version tag must name the board table it
+// was compiled with (board_get()->fw_tag); a mismatch means a build directory configured for
+// the other board, whose image other boards' update checks accept.
+typedef enum {
+    APP_BOOT_RUN = 0,          // an image that is already confirmed (or flashed over serial)
+    APP_BOOT_WRONG_TAG,        // confirmed or flashed, but the tag is wrong: log it loudly
+    APP_BOOT_CONFIRM_LATER,    // new update, tag right: confirm after the self-test
+    APP_BOOT_ROLL_BACK,        // new update with the wrong tag: never confirm it, go back
+} app_boot_action_t;
+
+app_boot_action_t app_boot_action(bool pending_verify, const char *version, const char *board_tag);
 
 // ------------------------------------------------------------ image header ----
 // First bytes of an ESP32 application image: esp_image_header_t (24 bytes), the first
@@ -68,9 +80,6 @@ const char *app_image_result_text(app_img_result_t r);  // English, for the log 
 // itself, so out_bits is 32 (no DSP dither) for every sink.
 void app_dsp_config(const settings_t *s, bool sink_hw_volume, float volume_db, dsp_config_t *out);
 
-// AVRCP absolute volume 0..127 -> player volume in dB (0 = mute, 127 = 0 dB, 60 dB range).
-float app_bt_volume_to_db(int v127);
-
 // ------------------------------------------------------------------- power ----
 #define APP_BATT_OFF_PERCENT 3u
 #define APP_BATT_OFF_VOLTS 3.40f
@@ -94,8 +103,26 @@ void app_autooff_activity(app_autooff_t *a, uint32_t now_ms);
 // Due when nothing played and no key was pressed for `minutes` (0 = never).
 bool app_autooff_due(const app_autooff_t *a, uint32_t now_ms, uint16_t minutes);
 
+// What else keeps the player on (the auto power-off timer restarts while it holds): the card
+// is with the USB card reader, or Wi-Fi mode is in use. Station mode has no client count, so
+// the web interface counts by its requests: one is running, or the last ended less than
+// APP_WEB_IDLE_HOLD_MS ago (an open page polls the status every second; a long upload or
+// OTA is a single request that runs for minutes).
+#define APP_WEB_IDLE_HOLD_MS 120000u
+
+typedef struct {
+    bool usb_reader;        // the card is with the USB card reader (Pro)
+    bool wifi_mode;         // the output mode is Wi-Fi
+    bool wifi_starting;     // the radio is still coming up
+    uint32_t wifi_clients;  // stations on our access point (0 in station mode)
+    uint32_t web_idle_ms;   // net_idle_ms(): 0 while a request runs, UINT32_MAX = none yet
+} app_autooff_hold_t;
+
+bool app_autooff_hold(const app_autooff_hold_t *h);
+
 // CPU boost while the output buffer runs low. The capacity is learnt from the highest level
-// seen since the last reset (wired DMA ~1920 frames, Bluetooth FIFO ~13000 frames).
+// seen since the last reset (wired FIFO + DMA ~10700 frames at 44.1 kHz, Bluetooth FIFO
+// ~13000 frames).
 typedef struct {
     uint32_t peak;
     bool on;

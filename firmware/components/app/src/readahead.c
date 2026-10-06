@@ -472,6 +472,19 @@ void readahead_abort_all(void) {
     xSemaphoreGive(R.lock);
 }
 
+bool readahead_wait_quiet(uint32_t timeout_ms) {
+    if (!R.inited) return true;
+    for (uint32_t t = 0;; t += 5) {
+        bool busy = false;
+        xSemaphoreTake(R.lock, portMAX_DELAY);
+        for (int i = 0; i < RA_STREAMS; i++) busy = busy || R.slot[i].busy;
+        xSemaphoreGive(R.lock);
+        if (!busy) return true;
+        if (t >= timeout_ms) return false;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
 void readahead_resume(void) {
     if (!R.inited) return;
     xSemaphoreTake(R.lock, portMAX_DELAY);

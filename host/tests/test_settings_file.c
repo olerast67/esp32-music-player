@@ -317,6 +317,56 @@ TEST(atomic_save_recovery) {
     cleanup(path);
 }
 
+// A file that exists but cannot be opened now (card error, no free handle; here: locked
+// by another program or no permission) is not "no settings file": the caller must not write
+// defaults over it, and a save must not drop its unknown keys.
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+static int lock_file(const char *path) {
+    int fd = -1;
+    _sopen_s(&fd, path, _O_RDONLY | _O_BINARY, _SH_DENYRW, _S_IREAD);
+    return fd;
+}
+static void unlock_file(const char *path, int fd) {
+    (void)path;
+    if (fd >= 0) _close(fd);
+}
+#else
+#include <sys/stat.h>
+static int lock_file(const char *path) { return chmod(path, 0) == 0 ? 0 : -1; }
+static void unlock_file(const char *path, int fd) {
+    if (fd >= 0) chmod(path, 0644);
+}
+#endif
+
+TEST(unreadable_is_not_missing) {
+    const char *path = "test_settings_locked.ini";
+    cleanup(path);
+    write_file(path, "brightness = 42\nfuture.key = kept\n", 34);
+    const int fd = lock_file(path);
+    CHECK(fd >= 0);
+    FILE *probe = fopen(path, "rb");
+    const bool locked = probe == NULL;
+    if (probe) fclose(probe);  // running as root: nothing to test
+    settings_t s;
+    if (locked) {
+        CHECK_EQ_INT(settings_load(&s, path), CORE_EIO);
+        CHECK_EQ_INT(s.brightness, 60);  // defaults, but the caller knows not to save them
+        s.brightness = 10;
+        CHECK_EQ_INT(settings_save(&s, path), CORE_EIO);
+    }
+    unlock_file(path, fd);
+    CHECK_EQ_INT(settings_load(&s, path), CORE_OK);
+    CHECK_EQ_INT(s.brightness, 42);
+    const char *text = read_file(path);
+    CHECK(text && strstr(text, "future.key = kept\n"));
+    cleanup(path);
+    CHECK_EQ_INT(settings_load(&s, path), CORE_ENOTFOUND);
+}
+
 TEST(key_api) {
     settings_t s;
     fill_custom(&s);
@@ -411,4 +461,4 @@ TEST(key_api) {
 }
 
 TEST_MAIN(RUN(defaults) RUN(save_load_round_trip) RUN(unknown_keys_preserved) RUN(garbage_tolerance)
-              RUN(atomic_save_recovery) RUN(key_api))
+              RUN(atomic_save_recovery) RUN(unreadable_is_not_missing) RUN(key_api))

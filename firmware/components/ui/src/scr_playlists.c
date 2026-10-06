@@ -301,10 +301,30 @@ typedef struct {
     bool own, favorites;
     playlist_t *pl;
     uint32_t n;
+    // CUE range of the playing queue entry, cached for the status it was read for.
+    uint32_t cur_sig;
+    bool cur_valid;
+    uint32_t cur_start_ms;
     ui_title_t title;
     ui_list_t list;
     lv_obj_t *empty;
 } pl_st_t;
+
+// Start of the playing queue entry. The tracks of a CUE sheet share one audio file and
+// differ only in their range, so the path alone would mark all of them as playing.
+static uint32_t playing_start_ms(pl_st_t *st, const player_status_t *ps) {
+    uint32_t sig = (ui_hash(ps->path) ^ ui_hash(ps->title) * 31u) + ps->queue_index * 7u + ps->queue_length;
+    if (st->cur_valid && st->cur_sig == sig) return st->cur_start_ms;
+    st->cur_sig = sig;
+    st->cur_valid = true;
+    st->cur_start_ms = UINT32_MAX;
+    player_t *p = ui_player();
+    queue_item_t *qi = core_malloc(sizeof *qi);
+    if (p && qi && player_queue_get(p, ps->queue_index, qi) == CORE_OK && strcmp(qi->path, ps->path) == 0)
+        st->cur_start_ms = qi->start_ms;
+    core_free(qi);
+    return st->cur_start_ms;
+}
 
 static void pl_fill(void *user, uint32_t index, ui_row_t *row) {
     pl_st_t *st = user;
@@ -326,7 +346,9 @@ static void pl_fill(void *user, uint32_t index, ui_row_t *row) {
     }
     core_strlcpy(row->value, e->artist, sizeof row->value);
     const player_status_t *ps = ui_status();
-    if (ps->queue_length && strcmp(ps->path, e->path) == 0 && ps->title[0]) {
+    bool cue = e->start_ms || e->end_ms;
+    if (ps->queue_length && strcmp(ps->path, e->path) == 0 && ps->title[0] &&
+        (!cue || playing_start_ms(st, ps) == e->start_ms)) {
         row->icon = ps->state == PLAYER_PAUSED ? ICON_PAUSE : ICON_VOL_UP;
         row->lead[0] = '\0';
         row->flags |= UI_ROWF_MARK;
@@ -383,14 +405,18 @@ static void pl_close(ui_screen_t *s) {
     st->pl = NULL;
 }
 
-static queue_item_t *pl_items(pl_st_t *st, uint32_t *n_out) {
+// Queue entries for the playlist: all of it, or the PLAYER_QUEUE_MAX entries around
+// center (*first_out = the playlist index of items[0]).
+static queue_item_t *pl_items(pl_st_t *st, uint32_t center, uint32_t *n_out, uint32_t *first_out) {
     *n_out = 0;
     uint32_t n = st->n < PLAYER_QUEUE_MAX ? st->n : PLAYER_QUEUE_MAX;
+    uint32_t first = ui_window_start(st->n, center, PLAYER_QUEUE_MAX);
+    *first_out = first;
     queue_item_t *items = core_calloc(n ? n : 1, sizeof(queue_item_t));
     if (!items) return NULL;
     library_t *lib = ui_library();
     for (uint32_t i = 0; i < n; i++) {
-        const playlist_entry_t *e = playlist_get(st->pl, i);
+        const playlist_entry_t *e = playlist_get(st->pl, first + i);
         if (!e) continue;
         core_strlcpy(items[i].path, e->path, sizeof items[i].path);
         items[i].start_ms = e->start_ms;
@@ -403,9 +429,9 @@ static queue_item_t *pl_items(pl_st_t *st, uint32_t *n_out) {
 }
 
 static void pl_play(pl_st_t *st, uint32_t start, bool shuffle) {
-    uint32_t n;
-    queue_item_t *items = pl_items(st, &n);
-    if (items && n) ui_play_items(items, n, shuffle ? (ui_now() * 2654435761u) % n : start, shuffle);
+    uint32_t n, first;
+    queue_item_t *items = pl_items(st, start, &n, &first);
+    if (items && n) ui_play_items(items, n, shuffle ? (ui_now() * 2654435761u) % n : start - first, shuffle);
     core_free(items);
 }
 

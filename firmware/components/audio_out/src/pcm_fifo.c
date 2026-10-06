@@ -102,9 +102,30 @@ static uint32_t write_spans(pcm_fifo_t *f, uint32_t frames, span_fill_fn fill, c
     return n;
 }
 
+typedef struct {
+    uint32_t *dither;
+    int32_t gain_q30;
+} q31_ctx_t;
+
+#define GAIN_BLOCK_SAMPLES 64u
+
 static void fill_q31(int16_t *dst, uint32_t frames, const void *src, uint32_t off, void *ctx) {
+    const q31_ctx_t *c = (const q31_ctx_t *)ctx;
     const int32_t *pcm = (const int32_t *)src + (size_t)off * 2u;
-    pcm_q31_to_s16_dither(pcm, dst, (size_t)frames * 2u, (uint32_t *)ctx);
+    size_t samples = (size_t)frames * 2u;
+    if (c->gain_q30 >= PCM_FIFO_GAIN_UNITY) {
+        pcm_q31_to_s16_dither(pcm, dst, samples, c->dither);
+        return;
+    }
+    // Attenuate in Q31 (|gain| <= 1: no overflow), then one dither to 16 bits.
+    int32_t tmp[GAIN_BLOCK_SAMPLES];
+    const int64_t g = c->gain_q30 > 0 ? c->gain_q30 : 0;
+    for (size_t done = 0; done < samples;) {
+        size_t n = samples - done < GAIN_BLOCK_SAMPLES ? samples - done : GAIN_BLOCK_SAMPLES;
+        for (size_t i = 0; i < n; i++) tmp[i] = (int32_t)(((int64_t)pcm[done + i] * g + (1 << 29)) >> 30);
+        pcm_q31_to_s16_dither(tmp, dst + done, n, c->dither);
+        done += n;
+    }
 }
 
 static void fill_s16(int16_t *dst, uint32_t frames, const void *src, uint32_t off, void *ctx) {
@@ -112,9 +133,15 @@ static void fill_s16(int16_t *dst, uint32_t frames, const void *src, uint32_t of
     memcpy(dst, (const int16_t *)src + (size_t)off * 2u, (size_t)frames * 2u * sizeof(int16_t));
 }
 
-uint32_t pcm_fifo_write_q31(pcm_fifo_t *f, const int32_t *pcm, uint32_t frames, uint32_t *dither_state) {
+uint32_t pcm_fifo_write_q31_gain(pcm_fifo_t *f, const int32_t *pcm, uint32_t frames, uint32_t *dither_state,
+                                 int32_t gain_q30) {
     if (!f || !f->buf || !pcm || !frames || !dither_state) return 0;
-    return write_spans(f, frames, fill_q31, pcm, dither_state);
+    q31_ctx_t c = {.dither = dither_state, .gain_q30 = gain_q30};
+    return write_spans(f, frames, fill_q31, pcm, &c);
+}
+
+uint32_t pcm_fifo_write_q31(pcm_fifo_t *f, const int32_t *pcm, uint32_t frames, uint32_t *dither_state) {
+    return pcm_fifo_write_q31_gain(f, pcm, frames, dither_state, PCM_FIFO_GAIN_UNITY);
 }
 
 uint32_t pcm_fifo_write_s16(pcm_fifo_t *f, const int16_t *pcm, uint32_t frames) {
@@ -131,6 +158,14 @@ static void apply_flush(pcm_fifo_t *f) {
     uint32_t r = LOAD_RELAXED(&f->rd);
     if ((int32_t)(at - r) > 0) STORE_RELEASE(&f->rd, at);
     STORE_RELEASE(&f->flush_ack, seq);
+    f->rebuffering = true;
+    f->playing = false;
+}
+
+void pcm_fifo_discard(pcm_fifo_t *f) {
+    if (!f || !f->buf) return;
+    apply_flush(f);
+    STORE_RELEASE(&f->rd, LOAD_ACQUIRE(&f->wr));
     f->rebuffering = true;
     f->playing = false;
 }

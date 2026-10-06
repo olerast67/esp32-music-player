@@ -50,6 +50,7 @@ static size_t path_len(const char *path) {
 
 void pq_batch_free(pq_batch_t *b) {
     if (!b) return;
+    pq_prep_free(b->prep);
     core_free(b->items);
     core_free(b->pool);
     core_free(b->order);
@@ -216,6 +217,7 @@ void pq_replace(pq_t *q, pq_batch_t *b, uint32_t start, bool shuffle, bool keep_
     q->count = q->cap = b->count;
     q->pool = b->pool;
     q->pool_len = q->pool_cap = b->pool_len;
+    q->lib_gen = b->lib_gen;
     b->items = NULL;
     b->order = NULL;
     b->pool = NULL;
@@ -251,6 +253,7 @@ uint32_t pq_insert(pq_t *q, const pq_batch_t *b, bool play_next) {
         return 0;
     }
     bool was_empty = q->count == 0;
+    if (was_empty) q->lib_gen = b->lib_gen;
     // Where the entries go in items[] (original order) and in order[] (play order).
     uint32_t at_item = q->count, at_pos = q->count;
     if (play_next && !was_empty) {
@@ -319,6 +322,54 @@ void pq_set_shuffle(pq_t *q, bool on, uint32_t seed) {
     }
     q->shuffled = on;
     q->gen++;
+}
+
+// -------------------------------------------------------------------- prepared edits ----
+void pq_prep_free(pq_prep_t *pr) {
+    if (!pr) return;
+    pq_free(&pr->q);
+    core_free(pr);
+}
+
+bool pq_prep_apply(pq_t *q, pq_prep_t *pr, pq_t *old) {
+    // An unchanged generation means unchanged entries, but the library ids may have been
+    // translated since (that keeps gen): the copy then holds the old ids.
+    if (!pr || !pr->kind || pr->gen != q->gen || pr->q.lib_gen != q->lib_gen) return false;
+    uint32_t cur = q->cur;  // the current entry may have moved on since the copy
+    switch ((pq_prep_kind_t)pr->kind) {
+    case PQ_PREP_REMOVE:
+        if (pr->pos < cur) cur--;
+        if (pr->q.count == 0) cur = 0;
+        else if (cur >= pr->q.count) cur = pr->q.count - 1;
+        break;
+    case PQ_PREP_INSERT:
+        // Play next went after the entry that was current at the copy.
+        if (pr->play_next && q->count && cur != pr->cur) return false;
+        if (q->count == 0) cur = 0;
+        break;
+    case PQ_PREP_SHUFFLE:
+        if (pr->q.count != q->count) return false;
+        if (q->count) {
+            const uint32_t item = q->order[cur];
+            if (pr->q.shuffled) {
+                // The order starts with the entry current at the copy. If another one plays
+                // now, the order must be the one pq_set_shuffle() gives for it: in place.
+                if (pr->q.order[0] != item) return false;
+                cur = 0;
+            } else {
+                cur = item;  // original order: position = item index
+            }
+        }
+        break;
+    default:
+        return false;
+    }
+    *old = *q;
+    *q = pr->q;
+    q->cur = cur;
+    memset(&pr->q, 0, sizeof pr->q);
+    pr->kind = 0;
+    return true;
 }
 
 const pq_item_t *pq_at(const pq_t *q, uint32_t pos) { return pos < q->count ? &q->items[q->order[pos]] : NULL; }

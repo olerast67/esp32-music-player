@@ -41,14 +41,25 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+      # Dependabot (.github/dependabot.yml) authors its commits as
+      # 49699333+dependabot[bot]@users.noreply.github.com but signs them off as
+      # <support@github.com>. Such a commit passes with exactly that trailer; the maintainer
+      # who merges the update takes the DCO responsibility for it.
       - name: Every commit has Signed-off-by
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           missing=0
+          bot_email='49699333+dependabot[bot]@users.noreply.github.com'
+          bot_signoff='Signed-off-by: dependabot[bot] <support@github.com>'
           for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
             author=$(git log -1 --format='%an <%ae>' "$c")
+            if [ "$(git log -1 --format='%ae' "$c")" = "$bot_email" ] \
+               && git log -1 --format=%B "$c" | grep -qxF "$bot_signoff"; then
+              echo "$(git log -1 --format='%h' "$c"): Dependabot commit, signed off as dependabot[bot]"
+              continue
+            fi
             if ! git log -1 --format=%B "$c" | grep -qiF "Signed-off-by: $author"; then
               echo "::error::$(git log -1 --format='%h %s' "$c"): no 'Signed-off-by: $author' line"
               missing=1

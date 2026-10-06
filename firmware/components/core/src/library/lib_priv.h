@@ -50,10 +50,12 @@ int lfs_stat(const char *path, lfs_stat_t *st);
 bool lfs_exists(const char *path);
 lfs_dir_t *lfs_opendir(const char *path);
 bool lfs_readdir(lfs_dir_t *d, lfs_dirent_t *e);  // skips "." and ".."
+bool lfs_dir_failed(const lfs_dir_t *d);          // the last lfs_readdir() ended on an error
 void lfs_closedir(lfs_dir_t *d);
 int lfs_mkdir(const char *path);   // CORE_OK if it already exists
 int lfs_mkdirs(const char *path);  // creates missing parents too
 int lfs_remove(const char *path);  // CORE_OK if missing
+int lfs_rmdir(const char *path);   // empty directory; CORE_OK if missing
 // Replace `to` with `from`: rename, or remove + rename where rename cannot overwrite (FAT, Windows).
 int lfs_replace(const char *from, const char *to);
 // Flush stdio buffers and ask the OS to write the file to the medium.

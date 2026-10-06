@@ -5,7 +5,9 @@
 // the card boots "pending verify". It is confirmed with esp_ota_mark_app_valid_cancel_
 // rollback() after a self-test: the UI task runs, the card was tried once, and 10 s passed
 // without a crash. A crash or reset before that makes the bootloader return to the previous
-// image on the next boot.
+// image on the next boot. An image whose version tag does not name the board table it was
+// compiled with (built in a directory configured for the other board) is never confirmed:
+// it rolls back at once (firmware/CMakeLists.txt refuses to configure such a build).
 //
 // Card update: /sdcard/update/firmware.bin (the "-app.bin" of a release) is checked (ESP32
 // image magic and chip, application descriptor of the same project, board tag "+lite" /
@@ -46,6 +48,7 @@ _Static_assert(offsetof(esp_app_desc_t, project_name) == APP_DESC_PROJECT_OFFSET
 static struct {
     bool pending_verify;
     bool confirmed;
+    bool never_confirm;       // the image carries the wrong board tag
     bool storage_tried;
     bool card_check_waiting;  // a card update waits for the confirmation
 } U;
@@ -53,16 +56,38 @@ static struct {
 void update_boot_init(void) {
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
-    if (run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
-        U.pending_verify = true;
+    U.pending_verify =
+        run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+    const char *version = esp_app_get_description()->version;
+    const char *tag = app_board()->fw_tag;
+    switch (app_boot_action(U.pending_verify, version, tag)) {
+    case APP_BOOT_RUN:
+        break;
+    case APP_BOOT_WRONG_TAG:
+        ESP_LOGE(TAG, "version %s has no board tag \"+%s\" (built in a directory configured for another board?): "
+                      "updates for this board will be refused", version, tag);
+        break;
+    case APP_BOOT_CONFIRM_LATER:
         ESP_LOGW(TAG, "new firmware on %s: confirming after the self-test", run->label);
+        break;
+    case APP_BOOT_ROLL_BACK: {
+        // Compiled for this board table but tagged for another: the update checks of the
+        // other board would take it too, so it must not stay. Back to the previous image now;
+        // if that is impossible it stays unconfirmed and the bootloader drops it at the next
+        // reset.
+        U.never_confirm = true;
+        ESP_LOGE(TAG, "new firmware %s is not tagged \"+%s\": rolling back", version, tag);
+        esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+        ESP_LOGE(TAG, "rollback failed (%s): the image stays unconfirmed", esp_err_to_name(err));
+        break;
+    }
     }
 }
 
 void update_note_storage_tried(void) { U.storage_tried = true; }
 
 void update_service(uint32_t now) {
-    if (!U.pending_verify || U.confirmed) return;
+    if (!U.pending_verify || U.confirmed || U.never_confirm) return;
     if (now < SELF_TEST_MS || !U.storage_tried || !ui_task_ui_ready()) return;
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err != ESP_OK) {

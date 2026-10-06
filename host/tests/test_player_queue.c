@@ -569,6 +569,104 @@ TEST(random_commands) {
     mem_sink_free(&b);
 }
 
+// Edits prepared on a copy of the queue by the commanding thread give exactly the queue the
+// audio thread's in-place edits give: same entries, order, position and shuffle state. Several
+// edits in one batch exercise the fallback (the queue changed since the copy) and a current
+// entry that moved between the copy and the swap.
+static bool same_queue(player_t *a, player_t *b) {
+    player_status_t sa = status_of(a), sb = status_of(b);
+    uint32_t n = player_queue_count(a);
+    if (n != player_queue_count(b) || sa.queue_index != sb.queue_index || sa.shuffle != sb.shuffle ||
+        sa.state != sb.state || strcmp(sa.title, sb.title) != 0) {
+        return false;
+    }
+    queue_item_t x, y;
+    for (uint32_t i = 0; i < n; i++) {
+        if (player_queue_get(a, i, &x) != CORE_OK || player_queue_get(b, i, &y) != CORE_OK) return false;
+        if (strcmp(x.path, y.path) != 0) return false;
+    }
+    return true;
+}
+
+TEST(prepared_edits_equal_in_place) {
+    mem_sink_t ma, mb;
+    mem_sink_init(&ma, "mem", SINK_CAP_BITPERFECT);
+    mem_sink_init(&mb, "mem", SINK_CAP_BITPERFECT);
+    ma.discard = mb.discard = true;
+    player_t *pa = new_player(&ma), *pb = new_player(&mb);
+    player_test_set_prep_min(pa, 0);           // every edit prepared
+    player_test_set_prep_min(pb, UINT32_MAX);  // every edit in place
+    player_test_set_seed(pa, 77);
+    player_test_set_seed(pb, 77);
+    enum { N = 48 };
+    queue_item_t it[N];
+    int idx[N];
+    for (int i = 0; i < N; i++) idx[i] = i % NFILES;
+    fill_items(it, idx, N);
+    player_t *ps[2] = {pa, pb};
+    for (int k = 0; k < 2; k++) player_cmd_play_items(ps[k], it, N, 5, false);
+    run_n(pa, 1);
+    run_n(pb, 1);
+    // The prepared path is really taken: the command carries the edited copy.
+    player_cmd_queue_remove(pa, 3);
+    CHECK(pa->ring_count == 1 && pa->ring[pa->ring_head].ptr != NULL);
+    player_cmd_queue_remove(pb, 3);
+    CHECK(pb->ring_count == 1 && pb->ring[pb->ring_head].ptr == NULL);
+    run_n(pa, 1);
+    run_n(pb, 1);
+    CHECK(same_queue(pa, pb));
+    uint32_t rng = 4242;
+    int bad = 0;
+    for (int step = 0; step < 1500; step++) {
+        const uint32_t r = pq_rand(&rng);
+        const int cmds = 1 + (int)((r >> 28) % 3);  // up to three commands before the audio thread runs
+        uint32_t rr = r;
+        for (int c = 0; c < cmds; c++) {
+            rr = pq_rand(&rr);
+            const uint32_t cnt = player_queue_count(pa);
+            for (int k = 0; k < 2; k++) {
+                player_t *p = ps[k];
+                switch (rr % 10) {
+                case 0:
+                    if ((rr >> 8) % 8 == 0) player_cmd_play_items(p, it, 1 + (rr >> 12) % N, (rr >> 20) % N, (rr >> 4) & 1);
+                    break;
+                case 1: player_cmd_enqueue(p, it + (rr >> 8) % 8, 1 + (rr >> 12) % 3, (rr >> 16) & 1); break;
+                case 2:
+                case 3: player_cmd_queue_remove(p, cnt ? (rr >> 8) % cnt : 0); break;
+                case 4: player_cmd_set_shuffle(p, (rr >> 8) & 1); break;
+                case 5: player_cmd_next(p); break;
+                case 6: player_cmd_prev(p); break;
+                case 7: player_cmd_queue_jump(p, cnt ? (rr >> 8) % cnt : 0); break;
+                case 8: player_cmd_set_repeat(p, (repeat_mode_t)((rr >> 8) % 3)); break;
+                default: break;
+                }
+            }
+        }
+        const int iters = 1 + (int)((r >> 24) % 3);
+        for (int i = 0; i < iters; i++) {
+            player_run_once(pa);
+            player_run_once(pb);
+        }
+        if (!same_queue(pa, pb)) {
+            if (!bad) {
+                player_status_t sa = status_of(pa), sb = status_of(pb);
+                printf("  queues differ after step %d: %u/%u entries, index %u/%u\n", step,
+                       (unsigned)player_queue_count(pa), (unsigned)player_queue_count(pb), (unsigned)sa.queue_index,
+                       (unsigned)sb.queue_index);
+            }
+            bad++;
+        }
+        if (player_queue_count(pa) < 8) {
+            for (int k = 0; k < 2; k++) player_cmd_enqueue(ps[k], it, N, false);  // keep it long
+        }
+    }
+    CHECK_EQ_INT(bad, 0);
+    player_destroy(pa);
+    player_destroy(pb);
+    mem_sink_free(&ma);
+    mem_sink_free(&mb);
+}
+
 // ------------------------------------------------------------------- real threads ----
 #if defined(_WIN32)
 static void *lk_create(void) {
@@ -693,4 +791,5 @@ TEST(threads_smoke) {
 
 TEST_MAIN(make_files(); core_events_set_sink(ev_sink, NULL);
           RUN(queue_ops) RUN(queue_capacity) RUN(shuffle_determinism) RUN(repeat_modes) RUN(prev_logic)
-              RUN(command_merging_and_overflow) RUN(random_commands) RUN(threads_smoke))
+              RUN(command_merging_and_overflow) RUN(random_commands) RUN(prepared_edits_equal_in_place)
+                  RUN(threads_smoke))

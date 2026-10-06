@@ -82,6 +82,54 @@ int btn_machine_update(btn_machine_t *m, bool raw_pressed, uint32_t now_ms, ui_i
 bool btn_machine_busy(const btn_machine_t *m);
 
 // ---------------------------------------------------------------------------
+// Expander reads driven by its INT line
+// ---------------------------------------------------------------------------
+// The expander pulls INT (open drain) low after an input changed and releases it when the
+// port is read. With an INT line the expander is read only when INT is low, while one of
+// its keys is busy (pressed or debouncing), after a failed read, and at least every
+// INPUT_EXP_FALLBACK_MS (a change can be lost: a PCF8574 also clears INT on a port write).
+// The line is given up (stuck: read on every poll, fast polling for good) when it stays low
+// across successful reads for INPUT_INT_STUCK_MS (floating or shorted), or when fallback
+// reads find INPUT_INT_MISSED_MAX changed levels that INT did not announce (the wire is
+// missing and the pull-up holds the pin high: only 100 ms polling would see short taps).
+#define INPUT_EXP_FALLBACK_MS 100
+#define INPUT_INT_STUCK_MS 200
+#define INPUT_INT_MISSED_MAX 2
+
+typedef struct {
+    bool has_int;         // an INT line is configured
+    bool stuck;           // INT given up: read on every poll
+    bool retry;           // the last read failed
+    bool low_timing;      // INT seen low right after successful reads since low_since_ms
+    uint8_t missed;       // changes found by fallback reads without INT
+    uint32_t low_since_ms;
+    uint32_t last_read_ms;
+} exp_sched_t;
+
+typedef enum {
+    EXP_READ_NONE = 0,
+    EXP_READ_ALWAYS,    // no usable INT line: every poll
+    EXP_READ_INT,       // INT is low (or the last read failed)
+    EXP_READ_BUSY,      // a key on the expander is held or debouncing
+    EXP_READ_FALLBACK,  // INT high and idle: the periodic safety read
+} exp_read_t;
+
+void exp_sched_init(exp_sched_t *s, bool has_int, uint32_t now_ms);
+// int_low: INT level now (ignored without INT). busy: a key on the expander is pressed or
+// debouncing. Whether (and why) the expander should be read in this poll.
+exp_read_t exp_sched_reason(const exp_sched_t *s, bool int_low, bool busy, uint32_t now_ms);
+// True when the expander should be read in this poll.
+bool exp_sched_should_read(const exp_sched_t *s, bool int_low, bool busy, uint32_t now_ms);
+// After a read: ok = it succeeded, int_low_after = INT sampled right after it. Returns true
+// when this call found the line stuck (log it once).
+bool exp_sched_after_read(exp_sched_t *s, bool ok, bool int_low_after, uint32_t now_ms);
+// After a successful read for `why`: changed = the levels differ from the previous read.
+// Returns true when this call gave the INT line up (log it once).
+bool exp_sched_note_levels(exp_sched_t *s, exp_read_t why, bool changed);
+// Without a usable INT line: read on every poll (and, when stuck, poll fast).
+static inline bool exp_sched_int_usable(const exp_sched_t *s) { return s->has_int && !s->stuck; }
+
+// ---------------------------------------------------------------------------
 // Wheel
 // ---------------------------------------------------------------------------
 // Difference between two readings of a counter that wraps to 0 at +-modulus (ESP32 PCNT

@@ -132,7 +132,14 @@ static int32_t file_read(void *c, void *dst, size_t len) {
         fc->pos = 0;
         if (fc->len == 0) break;
     }
-    if (done == 0 && ferror(fc->f)) return CORE_EIO;
+    if (ferror(fc->f)) {
+        // A read error, not the end of the file, even after part of the data: callers
+        // that stop at a short read must not take damaged data for a complete file.
+        clearerr(fc->f);
+        fc->len = fc->pos = 0;
+        fseek(fc->f, (long)fc->buf_start, SEEK_SET);  // keep the FILE position in step with tell()
+        return CORE_EIO;
+    }
     return (int32_t)done;
 }
 

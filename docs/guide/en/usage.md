@@ -25,6 +25,8 @@ On the "Now playing" screen the wheel changes the volume. Pressing the wheel swi
 
 With the screen off, Play, Next, Previous and the volume buttons work without turning it on. Other buttons turn the screen on first. With HOLD on, buttons do nothing; volume can be allowed in "Settings → Controls → Volume keys on hold".
 
+A powered-off player starts with a button press. On Lite any button on the PCF8574 expander works, the encoder push included: the expander wakes the player through its INT line on IO39. The BOOT button on the board and turning the encoder do not start it. On Pro the buttons and the wheel tilts start it; they are on the expander too.
+
 In Bluetooth mode the headphone buttons work: pause, next and previous track. The player sends its volume to the headphones as AVRCP absolute volume when the headphones support it.
 
 ## Menu
@@ -48,7 +50,8 @@ Player
     ├── Output mode       Wired, Bluetooth, Wi-Fi
     ├── Sound             equalizer, ReplayGain, crossfeed, gapless playback,
     │                     volume limit, start volume limit, SBC-XQ
-    ├── Display           brightness, auto brightness, screen off after, theme, language
+    ├── Display           brightness, auto brightness (no effect in 0.1), screen off after,
+    │                     theme, language
     ├── Controls          wheel direction, wheel in player, volume keys on hold, headset buttons
     ├── Sleep timer       15, 30, 45, 60, 90 or 120 minutes
     ├── Memory card       free space, update or rebuild the library, format to FAT32
@@ -58,6 +61,8 @@ Player
     │                     sort without The and A, reconnect automatically, restart
     └── About             version, board, DAC, memory, battery, licenses
 ```
+
+Auto brightness does nothing in firmware 0.1: there is no light sensor driver yet, and Lite has no sensor at all. Set the brightness by hand in "Settings → Display → Brightness".
 
 A long press on an album, artist, track or folder opens the action menu: "Shuffle", "Play next", "Add to queue", "Add to playlist", "Go to artist", "Go to album". The items depend on what the cursor is on.
 
@@ -159,7 +164,7 @@ Tracks play without gaps where the format allows it. ReplayGain comes from track
 
 - By the research estimate the lit screen adds 0.13-0.22 W, as much as all of the wired playback on Pro. The screen timeout is in "Settings → Display"; the shorter it is, the longer the player runs.
 - Wired playback draws the least. Bluetooth draws about twice as much by estimate, Wi-Fi more still: run updates and uploads on the charger.
-- On pause the player lowers the CPU frequency. "Settings → System → Auto power off" turns the player off after 5 to 60 minutes paused or stopped.
+- On pause in Wired mode the player stops the DAC clocks, and the CPU sleeps between button polls. "Settings → System → Auto power off" turns the player off after 5 to 60 minutes paused or stopped. In Wi-Fi mode it stays on while a device is connected to its hotspot or the web interface was used in the last 2 minutes.
 - The sleep timer stops playback after the chosen time.
 - The MAX17048 gauge reports the charge in percent. Lite without it estimates the charge from the voltage of the divider on IO36, and those numbers depend on the load.
 - The research estimates Lite at 15+ hours wired and 12+ hours over Bluetooth on 2500 mAh, and Pro at 30+ and 18+ hours. Both are estimates before measurement; a full discharge test will replace them.

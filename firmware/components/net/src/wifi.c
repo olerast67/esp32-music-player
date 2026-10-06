@@ -26,7 +26,6 @@
 #define AP_MAX_CLIENTS 4
 #define STA_START_TIMEOUT_MS 3000
 #define STA_RETRY_DELAY_MS 1000
-#define AP_PASS_DIGITS 8
 
 typedef enum { MODE_NONE = 0, MODE_AP, MODE_STA_CONNECTING, MODE_STA_CONNECTED } radio_mode_t;
 
@@ -94,16 +93,17 @@ static uint32_t hw_random(void *user) {
     return esp_random();
 }
 
-// A fresh access point password. The hardware RNG is only truly random while the radio
-// runs, so the station interface is started for a moment first.
+// A fresh access point password (NET_AP_PASS_LEN characters of NET_AP_PASS_ALPHABET, about
+// 60 bits). The hardware RNG is only truly random while the radio runs, so the station
+// interface is started for a moment first.
 static void generate_ap_pass(char *out, size_t size) {
     bool started = esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK;
     if (started) vTaskDelay(pdMS_TO_TICKS(50));
-    char digits[AP_PASS_DIGITS + 1];
-    net_random_digits(digits, AP_PASS_DIGITS, hw_random, NULL);
+    char pass[NET_AP_PASS_LEN + 1];
+    net_random_chars(pass, NET_AP_PASS_LEN, NET_AP_PASS_ALPHABET, hw_random, NULL);
     if (started) esp_wifi_stop();
     net_bits_clear(NET_BIT_STA_START | NET_BIT_STA_DISCONNECTED);
-    core_strlcpy(out, digits, size);
+    core_strlcpy(out, pass, size);
 }
 
 // ============================================================ lifetime ====

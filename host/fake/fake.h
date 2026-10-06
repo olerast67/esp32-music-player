@@ -29,11 +29,14 @@ void fake_advance(uint32_t ms);      // moves the clock: playback, timers, BT/Wi
 // ---- scenario controls (simulator script, tests) --------------------------------------
 void fake_set_mode(output_mode_t mode);  // immediate, without the async delay
 void fake_set_battery(uint8_t percent, bool charging);
-void fake_set_card(bool mounted);
+void fake_set_usb_power(bool on);         // external power without charging (read on the next poll)
+void fake_set_card(bool mounted);         // posts EV_STORAGE like the platform
+void fake_card_present(bool mounted);     // only the state: a mount that has not reported yet
 void fake_set_library_ready(bool ready);  // false: model->library() returns NULL
 bool fake_power_off_requested(void);
 uint32_t fake_settings_saves(void);        // number of settings_changed() calls
 uint8_t fake_backlight(void);
+uint32_t fake_cover_loads(void);           // load_cover() calls so far
 
 // ---- demo catalogue (fake_data.c) ---------------------------------------------------------
 typedef struct {
@@ -87,6 +90,11 @@ uint32_t fake_index_letter(const char *s);
 player_t *fake_player_instance(void);
 void fake_player_advance(uint32_t ms);
 void fake_player_apply_settings(const settings_t *s, bool bt_connected);
+
+// ---- library snapshots (fake_library.c) -----------------------------------------------------
+// A rescan in the real index renumbers artists, albums and genres. This moves their ids by
+// shift (tracks keep theirs); post EV_SCAN_DONE afterwards like the scan task does.
+void fake_library_renumber(uint32_t shift);
 
 // ---- file tree (fake_library.c) -------------------------------------------------------------
 // Extra files shown by fs_list_dir (saved playlists appear in the state folder).

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Host tests for the portable parts of the audio_out component (clock planning, SBC math,
-# PCM FIFO, Bluetooth device memory). Standalone so it does not depend on the ESP-IDF build:
+# PCM FIFOs, Bluetooth device memory). Standalone so it does not depend on the ESP-IDF build:
 #
 #   cmake -S firmware/components/audio_out/test_host -B host/build-audio -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=host/cmake/zig-toolchain.cmake     # Windows without a compiler
@@ -21,7 +21,9 @@ add_executable(test_audio_out
     ${AO_DIR}/src/wired_plan.c
     ${AO_DIR}/src/sbc_info.c
     ${AO_DIR}/src/pcm_fifo.c
+    ${AO_DIR}/src/wired_fifo.c
     ${AO_DIR}/src/bt_devices.c
+    ${AO_DIR}/src/bt_volume.c
     ${COMPONENTS_DIR}/core/src/util/base.c
     ${COMPONENTS_DIR}/core/src/util/audio.c)
 target_include_directories(test_audio_out PRIVATE

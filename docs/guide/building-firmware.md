@@ -80,9 +80,21 @@ idf.py -B build-pro  -DSDKCONFIG=build-pro/sdkconfig  "-DSDKCONFIG_DEFAULTS=sdkc
 idf.py -B build-lite -DSDKCONFIG=build-lite/sdkconfig menuconfig
 ```
 
-Там выбирается плата, максимальная частота процессора (160 МГц по умолчанию, 240 МГц снижают автономию по проводу примерно на треть), размер буфера упреждающего чтения, включение Bluetooth и Wi-Fi.
+Там выбирается максимальная частота процессора (160 МГц по умолчанию, 240 МГц снижают автономию по проводу примерно на треть), размер буфера упреждающего чтения, включение Bluetooth и Wi-Fi.
+
+Плату задают файл `sdkconfig.defaults.<плата>` и папка сборки, пункт выбора платы в menuconfig не трогайте. `firmware/CMakeLists.txt` берёт плату из `SDKCONFIG_DEFAULTS`, а этот параметр после первой сборки остаётся в кэше CMake папки сборки. Если потом переключить плату в меню папки `build-lite`, образ соберётся с выводами Pro, но с версией `0.1.0+lite`, flash на 8 МБ и разметкой `8mb.csv`. Плата с таким образом при старте пишет в лог, что в версии нет метки `+pro`, а обновления по Wi-Fi и с карты отклоняет, потому что метки платы не совпадают. Для другой платы нужна своя папка сборки со своим файлом defaults, как в командах выше.
 
 Образ приложения должен помещаться в слот OTA: 3 МБ на Lite, 4 МБ на Pro. Размер по разделам показывает `idf.py -B build-lite size`, CI проверяет предел на каждой сборке.
+
+### Версия
+
+Версию задаёт параметр `-DPLAYER_VERSION`, по умолчанию `0.1.0`. Название платы прошивка дописывает сама: `0.1.0+lite`, а для версии с метаданными сборки через точку, `0.2.0-dev+abc1234.lite`. Эта строка видна в «Настройки → О плеере», в `GET /api/system`, и по метке платы обновления по Wi-Fi и с карты отличают образы Lite и Pro. Вместе с платой строка должна уложиться в 31 символ.
+
+```bash
+idf.py -B build-lite -DSDKCONFIG=build-lite/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.lite" -DPLAYER_VERSION=0.2.0 build
+```
+
+CI передаёт номер тега без `v` для релизов (тег `v0.2.0` даёт `0.2.0+lite`), а остальным сборкам версию вида `<последний тег или 0.1.0>-dev+<короткий хеш коммита>`.
 
 Чтобы собрать один компонент без линковки всей прошивки:
 
@@ -106,7 +118,7 @@ idf.py -B build-lite -DSDKCONFIG=build-lite/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkc
 python tools/release/make_release.py all --version 0.1.0 --build lite=firmware/build-lite --build pro=firmware/build-pro --out dist
 ```
 
-Скрипт склеивает образы через esptool (`python -m pip install esptool`), смещения берёт из `flasher_args.json` папки сборки. Если esptool не установлен, образы склеивает встроенный код с тем же результатом. На тег `v*` эти файлы собирает CI (`.github/workflows/release.yml`) и выкладывает в релиз GitHub.
+Скрипт склеивает образы через esptool (`python -m pip install esptool`), смещения берёт из `flasher_args.json` папки сборки. Если esptool не установлен, образы склеивает встроенный код с тем же результатом. Версия `--version` должна совпадать с той, с которой собрана прошивка: скрипт читает версию из образа и при расхождении файлы не собирает. В окружении ESP-IDF (задана переменная `IDF_PATH`) скрипт пишет ещё `esp32-music-player-<версия>-licenses.txt`: NOTICE, тексты лицензий и список авторов picolibc из ESP-IDF. На тег `v*` эти файлы собирает CI (`.github/workflows/release.yml`) и выкладывает в релиз GitHub.
 
 ## Сборка и тесты на ПК
 
@@ -134,7 +146,7 @@ ctest --test-dir host/build --output-on-failure
 | `-DPLAYER_SANITIZE=ON` | AddressSanitizer и UBSan, на Linux и macOS |
 | `-DPLAYER_BUILD_UI=OFF` | без LVGL, интерфейса и симулятора: собирается быстрее |
 
-Тесты лежат в `host/tests/test_<модуль>_*.c`, модули называются `base`, `dsp`, `decoders`, `library`, `settings`, `player`. Тестовые файлы в `host/tests/data` генерирует `tools/gen_test_vectors.py`. У компонентов `audio_out`, `hmi` и `net` свои тесты на ПК в `firmware/components/<компонент>/test_host`:
+Тесты лежат в `host/tests/test_<модуль>_*.c`, модули называются `base`, `dsp`, `decoders`, `library`, `settings`, `player`. Тестовые файлы в `host/tests/data` генерирует `tools/gen_test_vectors.py`. У компонентов `app`, `audio_out`, `hmi` и `net` свои тесты на ПК в `firmware/components/<компонент>/test_host`. Сборка `host` включает их в общий прогон ctest, а отдельно они собираются так:
 
 ```bash
 cmake -S firmware/components/net/test_host -B host/build-net -G Ninja

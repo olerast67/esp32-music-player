@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host tests for the portable parts of audio_out: wired clock planning and negotiation,
-// CS4313x volume codes, SBC arithmetic and the XQ decision, the PCM FIFO, and the Bluetooth
-// device memory file.
+// CS4313x volume codes, SBC arithmetic and the XQ decision, the PCM FIFOs (Bluetooth s16 and
+// wired 32-bit), and the Bluetooth device memory file.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bt_devices.h"
+#include "bt_volume.h"
 #include "core/base.h"
 #include "core/dsp.h"
 #include "pcm_fifo.h"
 #include "sbc_info.h"
 #include "test.h"
+#include "wired_fifo.h"
 #include "wired_plan.h"
 
 // Test double for the core DSP routine (the real one lives in core_dsp): truncation, which
@@ -476,6 +478,244 @@ TEST(fifo_interleaving_stress) {
 
 // ========================================================== device memory ====
 
+TEST(fifo_q31_gain) {
+    pcm_fifo_t f;
+    CHECK_EQ_INT(pcm_fifo_init(&f, 256, 0, 0), CORE_OK);
+    int32_t in[2 * 100];
+    for (int i = 0; i < 200; i++) in[i] = (i & 1 ? -1 : 1) * (int32_t)(0x40000000 + i * 0x10000);
+    uint32_t dither = 0;
+    // Unity (and above): the plain conversion.
+    CHECK_EQ_INT(pcm_fifo_write_q31_gain(&f, in, 10, &dither, PCM_FIFO_GAIN_UNITY), 10);
+    CHECK_EQ_INT(pcm_fifo_write_q31_gain(&f, in, 10, &dither, INT32_MAX), 10);
+    // Half gain (-6.02 dB) on 100 frames: more than one internal block of 64 samples.
+    CHECK_EQ_INT(pcm_fifo_write_q31_gain(&f, in, 100, &dither, PCM_FIFO_GAIN_UNITY / 2), 100);
+    CHECK_EQ_INT(pcm_fifo_write_q31_gain(&f, in, 10, &dither, 0), 10);  // silence
+    CHECK_EQ_INT(pcm_fifo_write_q31_gain(&f, in, 10, &dither, -5), 10);  // negative = silence
+    int16_t out[2 * 140];
+    CHECK_EQ_INT(pcm_fifo_read(&f, out, 140, true), 140);
+    int bad = 0;
+    for (int i = 0; i < 20; i++) {
+        if (out[i] != (int16_t)(in[i] >> 16)) bad++;
+        if (out[20 + i] != (int16_t)(in[i] >> 16)) bad++;
+    }
+    for (int i = 0; i < 200; i++) {
+        int32_t half = (int32_t)(((int64_t)in[i] * (PCM_FIFO_GAIN_UNITY / 2) + (1 << 29)) >> 30);
+        if (out[40 + i] != (int16_t)(half >> 16)) bad++;
+    }
+    for (int i = 0; i < 40; i++) {
+        if (out[240 + i] != 0) bad++;
+    }
+    CHECK_EQ_INT(bad, 0);
+    CHECK_EQ_INT(dither, 2u * 140u);  // one dither pass per sample, whatever the gain
+    pcm_fifo_free(&f);
+}
+
+TEST(fifo_discard) {
+    pcm_fifo_t f;
+    CHECK_EQ_INT(pcm_fifo_init(&f, 64, 0, 8), CORE_OK);
+    int16_t in[2 * 32], out[2 * 16];
+    fill_seq(in, 32, 1);
+    CHECK_EQ_INT(pcm_fifo_write_s16(&f, in, 32), 32);
+    CHECK_EQ_INT(pcm_fifo_read(&f, out, 8, false), 8);
+    pcm_fifo_flush(&f);  // pending flush and discard together
+    CHECK_EQ_INT(pcm_fifo_write_s16(&f, in, 4), 4);
+    pcm_fifo_discard(&f);
+    CHECK_EQ_INT(pcm_fifo_level(&f), 0);
+    // Waits for the prebuffer again, then plays only what came after the discard.
+    CHECK_EQ_INT(pcm_fifo_write_s16(&f, in + 2 * 10, 8), 8);
+    CHECK_EQ_INT(pcm_fifo_read(&f, out, 16, false), 8);
+    CHECK_EQ_INT(out[0], in[2 * 10]);
+    pcm_fifo_free(&f);
+}
+
+TEST(bt_volume_scale) {
+    CHECK_NEAR(bt_audio_volume_to_db(0), -100.0, 1e-6);
+    CHECK_NEAR(bt_audio_volume_to_db(-5), -100.0, 1e-6);
+    CHECK_NEAR(bt_audio_volume_to_db(127), 0.0, 1e-6);
+    CHECK_NEAR(bt_audio_volume_to_db(300), 0.0, 1e-6);
+    CHECK_NEAR(bt_audio_volume_to_db(1), -60.0 + 60.0 / 127.0, 1e-4);
+    float prev = -1000.0f;
+    int mismatches = 0;
+    for (int v = 0; v <= 127; v++) {
+        float db = bt_audio_volume_to_db(v);
+        CHECK(db > prev);  // strictly increasing
+        prev = db;
+        // Round trip is exact: a volume the headphones report is not sent back changed.
+        if (bt_audio_volume_from_db(db) != v) mismatches++;
+    }
+    CHECK_EQ_INT(mismatches, 0);
+    CHECK_EQ_INT(bt_audio_volume_from_db(0.0f), 127);
+    CHECK_EQ_INT(bt_audio_volume_from_db(6.0f), 127);
+    CHECK_EQ_INT(bt_audio_volume_from_db(-60.0f), 0);
+    CHECK_EQ_INT(bt_audio_volume_from_db(-96.0f), 0);
+    CHECK_EQ_INT(bt_audio_volume_from_db(-INFINITY), 0);
+    CHECK_EQ_INT(bt_audio_volume_from_db(NAN), 0);
+    CHECK_EQ_INT(bt_audio_volume_from_db(-30.0f), 64);  // (30 / 60) * 127 = 63.5 -> 64
+    // Monotonic over the whole player range.
+    uint8_t pv = 0;
+    for (float db = -96.0f; db <= 0.0f; db += 0.25f) {
+        uint8_t v = bt_audio_volume_from_db(db);
+        CHECK(v >= pv);
+        pv = v;
+    }
+}
+
+TEST(bt_volume_gain) {
+    CHECK_EQ_INT(bt_volume_gain_q30(0.0f), 1 << 30);
+    CHECK_EQ_INT(bt_volume_gain_q30(3.0f), 1 << 30);
+    CHECK_NEAR(bt_volume_gain_q30(-6.0206f), (1 << 29), 2000.0);
+    CHECK_NEAR(bt_volume_gain_q30(-20.0f), (double)(1 << 30) / 10.0, 2.0);
+    CHECK_NEAR(bt_volume_gain_q30(-60.0f), (double)(1 << 30) / 1000.0, 1.0);
+    CHECK_EQ_INT(bt_volume_gain_q30(-121.0f), 0);
+    CHECK_EQ_INT(bt_volume_gain_q30(-INFINITY), 0);
+    CHECK_EQ_INT(bt_volume_gain_q30(NAN), 0);
+    CHECK(bt_volume_gain_q30(-100.0f) > 0);
+    int32_t prev = 0;
+    for (float db = -110.0f; db <= 0.0f; db += 0.5f) {
+        int32_t g = bt_volume_gain_q30(db);
+        CHECK(g >= prev);
+        prev = g;
+    }
+}
+
+// ================================================================ wired FIFO ====
+
+static void wfifo_seq(int32_t *pcm, uint32_t frames, uint32_t first) {
+    for (uint32_t i = 0; i < frames; i++) {
+        pcm[2 * i] = (int32_t)(first + i);
+        pcm[2 * i + 1] = -(int32_t)(first + i);
+    }
+}
+
+TEST(wired_fifo_sizes) {
+    CHECK_EQ_INT(wired_fifo_frames_for_ms(44100, 200), 8820);
+    CHECK_EQ_INT(wired_fifo_frames_for_ms(192000, 200), 38400);
+    CHECK_EQ_INT(wired_fifo_frames_for_ms(44100, 1), 45);  // rounded up
+    CHECK_EQ_INT(wired_fifo_frames_for_ms(0, 200), 0);
+    wired_fifo_t f;
+    CHECK_EQ_INT(wired_fifo_init(&f, 0), CORE_EINVAL);
+    CHECK_EQ_INT(wired_fifo_init(&f, WIRED_FIFO_MAX_FRAMES + 1), CORE_EINVAL);
+    CHECK_EQ_INT(wired_fifo_init(NULL, 16), CORE_EINVAL);
+    CHECK_EQ_INT(wired_fifo_init(&f, 1000), CORE_OK);  // not a power of two
+    CHECK_EQ_INT(f.capacity, 1000);
+    CHECK_EQ_INT(wired_fifo_space(&f), 1000);
+    CHECK_EQ_INT(wired_fifo_level(&f), 0);
+    wired_fifo_set_limit(&f, 0);
+    CHECK_EQ_INT(f.limit, 1);
+    wired_fifo_set_limit(&f, 5000);
+    CHECK_EQ_INT(f.limit, 1000);
+    wired_fifo_free(&f);
+    CHECK(f.buf == NULL);
+    CHECK_EQ_INT(wired_fifo_level(&f), 0);
+    CHECK_EQ_INT(wired_fifo_space(&f), 0);
+    const int32_t *span = (const int32_t *)&f;
+    CHECK_EQ_INT(wired_fifo_peek(&f, &span), 0);
+    CHECK(span == NULL);
+}
+
+TEST(wired_fifo_full_empty_and_wrap) {
+    wired_fifo_t f;
+    CHECK_EQ_INT(wired_fifo_init(&f, 10), CORE_OK);
+    int32_t in[2 * 32], expect = 0;
+    wfifo_seq(in, 32, 0);
+    CHECK_EQ_INT(wired_fifo_write(&f, in, 32), 10);  // full at the capacity
+    CHECK_EQ_INT(wired_fifo_level(&f), 10);
+    CHECK_EQ_INT(wired_fifo_space(&f), 0);
+    CHECK_EQ_INT(wired_fifo_write(&f, in, 1), 0);
+    const int32_t *span;
+    CHECK_EQ_INT(wired_fifo_peek(&f, &span), 10);
+    CHECK_EQ_INT(span[0], 0);
+    CHECK_EQ_INT(span[19], -9);
+    wired_fifo_consume(&f, 7);
+    CHECK_EQ_INT(wired_fifo_level(&f), 3);
+    expect = 7;
+    // Several laps: positions run over 2 x capacity and wrap many times.
+    uint32_t next_in = 10;
+    for (int lap = 0; lap < 50; lap++) {
+        int32_t chunk[2 * 7];
+        wfifo_seq(chunk, 7, next_in);
+        uint32_t n = wired_fifo_write(&f, chunk, 7);
+        CHECK_EQ_INT(n, 7);
+        next_in += n;
+        uint32_t got = 0;
+        while (got < 7) {
+            uint32_t run = wired_fifo_peek(&f, &span);
+            CHECK(run > 0);
+            if (!run) break;
+            if (run > 7 - got) run = 7 - got;
+            for (uint32_t i = 0; i < run; i++) {
+                CHECK_EQ_INT(span[2 * i], expect);
+                CHECK_EQ_INT(span[2 * i + 1], -expect);
+                expect++;
+            }
+            wired_fifo_consume(&f, run);
+            got += run;
+        }
+        CHECK_EQ_INT(wired_fifo_level(&f), 3);
+    }
+    // Consuming more than is queued stops at empty.
+    wired_fifo_consume(&f, 100);
+    CHECK_EQ_INT(wired_fifo_level(&f), 0);
+    CHECK_EQ_INT(wired_fifo_peek(&f, &span), 0);
+    wired_fifo_free(&f);
+}
+
+TEST(wired_fifo_limit_and_reset) {
+    wired_fifo_t f;
+    CHECK_EQ_INT(wired_fifo_init(&f, 100), CORE_OK);
+    int32_t in[2 * 100];
+    wfifo_seq(in, 100, 1);
+    wired_fifo_set_limit(&f, 40);  // 200 ms at a lower rate
+    CHECK_EQ_INT(wired_fifo_space(&f), 40);
+    CHECK_EQ_INT(wired_fifo_write(&f, in, 100), 40);
+    CHECK_EQ_INT(wired_fifo_space(&f), 0);
+    wired_fifo_set_limit(&f, 30);  // lower than queued: nothing is lost, no space
+    CHECK_EQ_INT(wired_fifo_level(&f), 40);
+    CHECK_EQ_INT(wired_fifo_space(&f), 0);
+    wired_fifo_consume(&f, 15);
+    CHECK_EQ_INT(wired_fifo_space(&f), 5);
+    wired_fifo_reset(&f);
+    CHECK_EQ_INT(wired_fifo_level(&f), 0);
+    CHECK_EQ_INT(f.limit, 30);  // kept
+    CHECK_EQ_INT(wired_fifo_write(&f, in, 3), 3);
+    const int32_t *span;
+    CHECK_EQ_INT(wired_fifo_peek(&f, &span), 3);
+    CHECK_EQ_INT(span[0], 1);
+    CHECK_EQ_INT(wired_fifo_write(NULL, in, 3), 0);
+    CHECK_EQ_INT(wired_fifo_write(&f, NULL, 3), 0);
+    wired_fifo_free(&f);
+}
+
+TEST(wired_fifo_random_sizes_keep_order) {
+    wired_fifo_t f;
+    CHECK_EQ_INT(wired_fifo_init(&f, 1234), CORE_OK);
+    wired_fifo_set_limit(&f, 999);
+    int32_t chunk[2 * 600];
+    uint32_t rng = 12345, next_in = 0, expect = 0, errors = 0;
+    for (int step = 0; step < 20000; step++) {
+        rng = rng * 1103515245u + 12345u;
+        uint32_t want = (rng >> 8) % 600u + 1u;
+        if ((rng >> 4) & 1u) {
+            wfifo_seq(chunk, want, next_in);
+            next_in += wired_fifo_write(&f, chunk, want);
+        } else {
+            const int32_t *span;
+            uint32_t run = wired_fifo_peek(&f, &span);
+            if (run > want) run = want;
+            for (uint32_t i = 0; i < run; i++) {
+                if (span[2 * i] != (int32_t)expect || span[2 * i + 1] != -(int32_t)expect) errors++;
+                expect++;
+            }
+            wired_fifo_consume(&f, run);
+        }
+        if (wired_fifo_level(&f) != next_in - expect) errors++;
+        if (wired_fifo_level(&f) > f.limit) errors++;
+    }
+    CHECK_EQ_INT(errors, 0);
+    CHECK(next_in > 100000);
+    wired_fifo_free(&f);
+}
+
 TEST(bt_addr_parse_format) {
     uint8_t a[6];
     CHECK(bt_addr_parse("AA:bb:0C:dd:ee:FF", a));
@@ -680,6 +920,9 @@ TEST_MAIN(RUN(pcm5102_plans) RUN(cs43131_plans_i2s0_route) RUN(cs43131_plans_apl
                   RUN(sbc_frame_and_bitrate) RUN(sbc_cie_decode) RUN(sbc_bluedroid_bitpool_search) RUN(sbc_xq_caps)
                       RUN(fifo_init_and_limits) RUN(fifo_wraparound) RUN(fifo_prebuffer_and_underrun)
                           RUN(fifo_flush) RUN(fifo_q31_conversion) RUN(fifo_interleaving_stress)
+                              RUN(fifo_q31_gain) RUN(fifo_discard) RUN(bt_volume_scale) RUN(bt_volume_gain)
+                              RUN(wired_fifo_sizes) RUN(wired_fifo_full_empty_and_wrap)
+                                  RUN(wired_fifo_limit_and_reset) RUN(wired_fifo_random_sizes_keep_order)
                               RUN(bt_addr_parse_format) RUN(bt_devices_parse_file)
                                   RUN(bt_devices_roundtrip_and_names) RUN(bt_devices_eviction_and_remove)
                                       RUN(bt_devices_xq_policy) RUN(bt_devices_file_io) RUN(bt_devices_parse_fuzz))

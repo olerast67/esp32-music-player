@@ -21,12 +21,15 @@
 //   genre ids   : genres with music first, then by name
 //   track ids   : scan order (depth-first walk, folders and files in collation order)
 // Ids are valid for one snapshot: after a scan completes the UI must re-query views.
+// The scan also keeps a map from the ids of the previous snapshot to the new ones
+// (library_translate_ids()), so ids held for a long time (the play queue) can follow.
 // Because album ids are grouped by artist, "albums of an artist" is a contiguous id
 // range and "tracks of an album/artist" is a contiguous slice of one array ordered by
 // (album id, disc, track number, file order). Most views need no per-view array.
 //
 // Files in <db_dir> (all start with a 32-byte header: magic, version, kind,
-// generation, count, payload size, CRC):
+// generation, count, payload size, CRC). Each name carries the snapshot generation
+// ("tracks-0a1b2c3d.bin"):
 //   tracks.bin   84-byte records (string offsets, album/genre build ids, stream info,
 //                ReplayGain, cover offset, size + mtime for incremental scans)
 //   strings.bin  UTF-8 pool of per-track strings (folder paths, names, titles,
@@ -37,8 +40,8 @@
 //   *.idx        uint32 arrays: tracks.idx (TRACKS view + letter jump table),
 //                recent.idx, albums.idx (by title), albtrk.idx (album order),
 //                galbums.idx (albums per genre), books.idx (audiobooks by title)
-//   info.bin     counts, options and the CRC-32 of every 4 KiB block of tracks.bin,
-//                strings.bin and files.bin; written last = commit record
+//   info.bin     counts, options, commit sequence and the CRC-32 of every 4 KiB block
+//                of tracks.bin, strings.bin and files.bin; written last = commit record
 //   positions.bin  playback positions (separate life cycle, atomic rewrite)
 // Small files are checked with a whole-file CRC at load. The big ones are checked
 // per 4 KiB block when a block enters the cache; a bad block marks the snapshot
@@ -46,14 +49,16 @@
 // from their tags instead of trusting the old records.
 //
 // RAM (loaded snapshot). In RAM: entity tables and names, view arrays, block CRCs,
-// the files.bin fence, 128 KiB block cache, 16 KiB positions table. On the card:
-// records and per-track strings. Per 30 000 tracks with ~3 000 albums:
+// the files.bin fence, 128 KiB block cache, 16 KiB positions table, and after a scan the
+// id map of the previous snapshot (4 B per old track). On the card: records and
+// per-track strings. Per 30 000 tracks with ~3 000 albums:
 //   view arrays   tracks + recent + album order: 3 x 4 B per track    = 352 KiB
 //                 albums + genre albums + audiobooks, 4 B per album   ~  30 KiB
 //   entities      24 B per artist/album, 12 B per genre, bid maps     ~  95 KiB
 //   entity names  ~25 B per name                                      ~  90 KiB
 //   block CRCs    4 B per 4 KiB of tracks/strings/files (~5 MiB)      ~   5 KiB
 //   fixed         block cache 128 KiB + positions 16 KiB + state      ~ 146 KiB
+//   id map        after the first scan of a session, 4 B per track     = 117 KiB
 // Measured by test_library_perf (5 000 tracks, counting allocator): 146 KiB fixed +
 // 19.6 B per track, i.e. ~720 KiB for 30 000 tracks.
 // View rows are O(1): artist/album/genre rows come from RAM, track rows cost one
@@ -61,7 +66,9 @@
 //
 // RAM while scanning: the old snapshot stays loaded for readers; the builder keeps
 // 20 B per track (album, disc/track, mtime, path hash, key offset) + a title sort key
-// (<= 16 B), entity tables, and two uint32 arrays per track while sorting a view.
+// (<= 16 B), entity tables, two uint32 arrays per track while sorting a view, files.bin
+// of the old snapshot (8 B per track: one lookup per file without card reads) and the
+// id map (4 B per old track).
 // Measured: ~86 B per track in total with the old snapshot (at 10 tracks per album),
 // i.e. ~2.6 MiB of PSRAM for a 30 000-track rescan, ~1 MiB for 10 000 tracks.
 //
@@ -69,13 +76,18 @@
 // (hidden folders and "System Volume Information" skipped), stats each file right
 // after readdir (served from the FAT directory cache on ESP-IDF) and compares size +
 // mtime with the old snapshot: unchanged files reuse the old record, others are
-// parsed with tags_read_file(). Records and strings stream to <db_dir>/tmp while the
-// old snapshot keeps serving queries. Entity names use the majority spelling of the
-// merged variants. At the end all files are written to tmp, info.bin last, and swapped
-// in under the lock (remove + rename per file, info.bin last), then reloaded. After a
-// crash library_open() finishes an interrupted swap (tmp/info.bin complete) or drops
-// the partial tmp files; a snapshot that fails validation loads as empty and the next
-// scan rebuilds everything.
+// parsed. Records and strings of the new generation are written next to the old
+// snapshot, which keeps serving queries. Entity names use the majority spelling of the
+// merged variants. At the end all files are written, info.bin last; the new snapshot is
+// loaded and checked without the lock, swapped in under it (a pointer swap: readers,
+// the audio thread among them, never wait for card writes), and the old files are
+// deleted. After a crash library_open() takes the complete generation with the highest
+// commit sequence and deletes the rest; a snapshot that fails validation loads as empty
+// and the next scan rebuilds everything.
+//
+// File handles: the block-checked files are opened on the first cache miss, and the
+// scanner writes through buffers it flushes by append, so a scan holds at most three
+// handles at a time (FAT allows few: the readahead and state saves need theirs).
 #include "core/library.h"
 
 #include <math.h>
@@ -91,10 +103,38 @@ const char *const g_lib_db_names[DBF_COUNT] = {
     "albums.idx", "albtrk.idx",  "galbums.idx", "books.idx",    "info.bin",
 };
 
-int lib_db_path(const library_t *lib, bool tmp, int file, char *out, size_t cap) {
-    const char *name = file == DBF_POSITIONS ? "positions.bin" : g_lib_db_names[file];
-    int n = snprintf(out, cap, "%s%s/%s", lib->db_dir, tmp ? "/tmp" : "", name);
+int lib_db_path(const library_t *lib, uint32_t gen, int file, char *out, size_t cap) {
+    int n;
+    if (file == DBF_POSITIONS) {
+        n = snprintf(out, cap, "%s/positions.bin", lib->db_dir);
+    } else {
+        const char *name = g_lib_db_names[file], *dot = strchr(name, '.');
+        n = snprintf(out, cap, "%s/%.*s-%08lx%s", lib->db_dir, (int)(dot - name), name, (unsigned long)gen, dot);
+    }
     return (n < 0 || (size_t)n >= cap) ? CORE_EINVAL : CORE_OK;
+}
+
+// "tracks-0a1b2c3d.bin" -> DBF_TRACKS and its generation. False for other names.
+static bool parse_db_name(const char *name, int *kind, uint32_t *gen) {
+    for (int k = 0; k < DBF_COUNT; k++) {
+        const char *base = g_lib_db_names[k], *dot = strchr(base, '.');
+        const size_t bl = (size_t)(dot - base);
+        if (strncmp(name, base, bl) != 0 || name[bl] != '-') continue;
+        uint32_t g = 0;
+        const char *h = name + bl + 1;
+        int i = 0;
+        for (; i < 8; i++) {
+            const char c = h[i];
+            const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (v < 0) break;
+            g = g << 4 | (uint32_t)v;
+        }
+        if (i != 8 || strcmp(h + 8, dot) != 0) continue;
+        *kind = k;
+        *gen = g;
+        return true;
+    }
+    return false;
 }
 
 bool lib_hdr_ok(const db_hdr_t *h, int kind, uint32_t generation) {
@@ -108,21 +148,11 @@ static int64_t file_size_of(FILE *f) {
     return n < 0 ? -1 : (int64_t)n;
 }
 
-static bool read_hdr(const library_t *lib, bool tmp, int kind, db_hdr_t *h) {
-    char path[CORE_PATH_MAX];
-    if (lib_db_path(lib, tmp, kind, path, sizeof path)) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    bool ok = fread(h, 1, sizeof *h, f) == sizeof *h && lib_hdr_ok(h, kind, 0);
-    fclose(f);
-    return ok;
-}
-
 // Load a CRC-checked file completely. Returns the payload (caller frees) or NULL.
 static void *load_crc_file(const library_t *lib, int kind, uint32_t generation, uint32_t payload_expected,
                            db_hdr_t *hdr) {
     char path[CORE_PATH_MAX];
-    if (lib_db_path(lib, false, kind, path, sizeof path)) return NULL;
+    if (lib_db_path(lib, generation, kind, path, sizeof path)) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     void *buf = NULL;
@@ -149,15 +179,21 @@ static void cache_invalidate(library_t *lib) {
     for (int i = 0; i < LIB_CACHE_BLOCKS; i++) lib->cache[i].file = -1;
 }
 
-static void snap_free(library_t *lib) {
-    db_snap_t *s = &lib->snap;
+// Frees a snapshot that no reader can reach any more (closes its files).
+static void snap_release(db_snap_t *s) {
     for (int i = 0; i < 3; i++) {
         if (s->f[i]) fclose(s->f[i]);
     }
     core_free(s->info_buf);
     core_free(s->ent_buf);
+    core_free(s->files_mem);
     for (size_t i = 0; i < CORE_ARRAY_SIZE(s->view_buf); i++) core_free(s->view_buf[i]);
     memset(s, 0, sizeof *s);
+}
+
+static void snap_free(library_t *lib) {
+    snap_release(&lib->snap);
+    lib->pub_gen = 0;
     cache_invalidate(lib);
 }
 
@@ -182,11 +218,11 @@ static bool range_ok(uint32_t first, uint32_t count, uint32_t limit) {
     return first <= limit && count <= limit - first;
 }
 
-static int snap_load(library_t *lib) {
-    db_snap_t *s = &lib->snap;
-    snap_free(lib);
+// Loads and checks snapshot `gen` into s (empty on entry). Touches only the files of that
+// generation, so it runs without the lock while the loaded snapshot serves queries.
+static int snap_load(library_t *lib, db_snap_t *s, uint32_t gen) {
     db_hdr_t h;
-    uint8_t *ib = load_crc_file(lib, DBF_INFO, 0, UINT32_MAX, &h);
+    uint8_t *ib = load_crc_file(lib, DBF_INFO, gen, UINT32_MAX, &h);
     if (!ib) return CORE_ENOTFOUND;
     s->info_buf = ib;
     s->generation = h.generation;
@@ -215,16 +251,16 @@ static int snap_load(library_t *lib) {
         }
         s->files_fence = p;
     }
-    // Block-checked files stay open.
+    // Block-checked files: checked here, opened again on the first cache miss.
     for (int i = 0; i < 3; i++) {
         char path[CORE_PATH_MAX];
-        if (lib_db_path(lib, false, i, path, sizeof path)) goto corrupt;
-        s->f[i] = fopen(path, "rb");
+        if (lib_db_path(lib, s->generation, i, path, sizeof path)) goto corrupt;
+        FILE *f = fopen(path, "rb");
         db_hdr_t fh;
-        if (!s->f[i] || fread(&fh, 1, sizeof fh, s->f[i]) != sizeof fh || !lib_hdr_ok(&fh, i, s->generation) ||
-            fh.payload != payload_of(s, i) || file_size_of(s->f[i]) != (int64_t)LIB_HDR_SIZE + fh.payload) {
-            goto corrupt;
-        }
+        const bool ok = f && fread(&fh, 1, sizeof fh, f) == sizeof fh && lib_hdr_ok(&fh, i, s->generation) &&
+                        fh.payload == payload_of(s, i) && file_size_of(f) == (int64_t)LIB_HDR_SIZE + fh.payload;
+        if (f) fclose(f);
+        if (!ok) goto corrupt;
     }
     {
         uint64_t ent = (uint64_t)in->artists * sizeof(db_artist_t) + (uint64_t)in->albums * sizeof(db_album_t) +
@@ -303,8 +339,9 @@ static int snap_load(library_t *lib) {
               (unsigned)in->artists);
     return CORE_OK;
 corrupt:
-    CORE_LOGW(TAG, "index in %s is damaged or incomplete; it will be rebuilt by the next scan", lib->db_dir);
-    snap_free(lib);
+    CORE_LOGW(TAG, "index %08lx in %s is damaged or incomplete; it will be rebuilt by the next scan",
+              (unsigned long)gen, lib->db_dir);
+    snap_release(s);
     return CORE_ECORRUPT;
 }
 
@@ -326,8 +363,18 @@ static int cache_block(library_t *lib, int file, uint32_t block, const cache_slo
     if (off >= payload) return CORE_EINVAL;
     uint32_t len = CORE_MIN(LIB_BLOCK, payload - off);
     victim->file = -1;
+    if (!s->f[file]) {
+        char path[CORE_PATH_MAX];
+        if (lib_db_path(lib, s->generation, file, path, sizeof path) || !(s->f[file] = fopen(path, "rb"))) {
+            return CORE_EIO;
+        }
+    }
     if (fseek(s->f[file], (long)(LIB_HDR_SIZE + off), SEEK_SET) != 0 ||
         fread(victim->data, 1, len, s->f[file]) != len) {
+        // Opened again at the next miss: a transient error (card busy, no free handle)
+        // must not stick to this handle.
+        fclose(s->f[file]);
+        s->f[file] = NULL;
         return CORE_EIO;
     }
     if (lib_crc32(0, victim->data, len) != s->block_crc[file][block]) {
@@ -408,6 +455,15 @@ static int rec_path(library_t *lib, const db_rec_t *rec, char *out, size_t cap) 
     return core_path_join(out, cap, dir, name);
 }
 
+// Entry i of files.bin: from the RAM copy during a scan, else through the cache.
+static int files_ent(library_t *lib, uint32_t i, db_file_ent_t *e) {
+    if (lib->snap.files_mem) {
+        *e = lib->snap.files_mem[i];
+        return CORE_OK;
+    }
+    return cache_read(lib, DBF_FILES, i * (uint32_t)sizeof *e, e, sizeof *e);
+}
+
 uint32_t lib_find_path_locked(library_t *lib, const char *path, db_rec_t *rec_out) {
     db_snap_t *s = &lib->snap;
     if (!s->loaded || !s->info.tracks) return LIB_ID_NONE;
@@ -426,14 +482,14 @@ uint32_t lib_find_path_locked(library_t *lib, const char *path, db_rec_t *rec_ou
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         db_file_ent_t e;
-        if (cache_read(lib, DBF_FILES, mid * (uint32_t)sizeof e, &e, sizeof e)) return LIB_ID_NONE;
+        if (files_ent(lib, mid, &e)) return LIB_ID_NONE;
         if (e.hash < h) lo = mid + 1;
         else hi = mid;
     }
     char full[CORE_PATH_MAX];
     for (uint32_t i = lo; i < s->info.tracks; i++) {
         db_file_ent_t e;
-        if (cache_read(lib, DBF_FILES, i * (uint32_t)sizeof e, &e, sizeof e) || e.hash != h) break;
+        if (files_ent(lib, i, &e) || e.hash != h) break;
         db_rec_t rec;
         if (e.id >= s->info.tracks || lib_read_rec(lib, e.id, &rec)) continue;
         if (rec_path(lib, &rec, full, sizeof full) == CORE_OK && strcmp(full, path) == 0) {
@@ -444,64 +500,191 @@ uint32_t lib_find_path_locked(library_t *lib, const char *path, db_rec_t *rec_ou
     return LIB_ID_NONE;
 }
 
-// ------------------------------------------------------- tmp / recovery ----
-void lib_remove_tmp(const library_t *lib) {
-    char path[CORE_PATH_MAX];
-    for (int i = 0; i < DBF_COUNT; i++) {
-        if (lib_db_path(lib, true, i, path, sizeof path) == CORE_OK) lfs_remove(path);
-    }
-}
-
-static int move_tmp_files(const library_t *lib) {
-    char from[CORE_PATH_MAX], to[CORE_PATH_MAX];
-    int result = CORE_OK;
-    // info.bin goes last: it commits the new generation.
-    for (int i = 0; i < DBF_COUNT; i++) {
-        if (lib_db_path(lib, true, i, from, sizeof from) || lib_db_path(lib, false, i, to, sizeof to)) {
-            return CORE_EINVAL;
-        }
-        if (!lfs_exists(from)) continue;
-        int r = lfs_replace(from, to);
-        if (r) {
-            CORE_LOGE(TAG, "cannot move %s into place", from);
-            result = r;
-        }
-    }
-    return result;
-}
-
-// Finish a swap interrupted by a power loss, or drop an unfinished build.
-static void recover_tmp(library_t *lib) {
-    db_hdr_t info;
-    if (!read_hdr(lib, true, DBF_INFO, &info)) {
-        lib_remove_tmp(lib);
+// ---------------------------------------------------------- scan support ----
+void lib_files_mem(library_t *lib, bool load) {
+    if (!load) {
+        core_mutex_lock(lib->mutex);
+        core_free(lib->snap.files_mem);
+        lib->snap.files_mem = NULL;
+        core_mutex_unlock(lib->mutex);
         return;
     }
-    for (int i = 0; i < DBF_INFO; i++) {
-        db_hdr_t h;
-        bool ok = (read_hdr(lib, true, i, &h) || read_hdr(lib, false, i, &h)) && h.generation == info.generation;
-        if (!ok) {
-            lib_remove_tmp(lib);
+    // Only the scanning thread swaps snapshots, and it is the caller: the snapshot stays
+    // while the file is read without the lock.
+    core_mutex_lock(lib->mutex);
+    const db_snap_t *s = &lib->snap;
+    const bool want = s->loaded && !s->files_mem && s->info.tracks;
+    const uint32_t gen = s->generation, n = s->info.tracks, nb = s->info.crc_blocks[DBF_FILES];
+    const uint32_t *crc = s->block_crc[DBF_FILES];
+    core_mutex_unlock(lib->mutex);
+    if (!want) return;
+    const size_t bytes = (size_t)n * sizeof(db_file_ent_t);
+    db_file_ent_t *mem = core_malloc(bytes);
+    char path[CORE_PATH_MAX];
+    FILE *f = NULL;
+    bool ok = mem && lib_db_path(lib, gen, DBF_FILES, path, sizeof path) == CORE_OK && (f = fopen(path, "rb")) &&
+              fseek(f, LIB_HDR_SIZE, SEEK_SET) == 0 && fread(mem, 1, bytes, f) == bytes;
+    if (f) fclose(f);
+    for (uint32_t b = 0; ok && b < nb; b++) {
+        const size_t off = (size_t)b * LIB_BLOCK;
+        ok = lib_crc32(0, (const uint8_t *)mem + off, CORE_MIN((size_t)LIB_BLOCK, bytes - off)) == crc[b];
+    }
+    if (!ok) {
+        core_free(mem);  // lookups go through the cache, which reports damaged blocks
+        return;
+    }
+    core_mutex_lock(lib->mutex);
+    db_snap_t *ls = &lib->snap;
+    if (ls->generation == gen && !ls->files_mem) {
+        ls->files_mem = mem;
+        mem = NULL;
+        // The scan looks up every file in RAM: the handle is not needed meanwhile.
+        if (ls->f[DBF_FILES]) fclose(ls->f[DBF_FILES]);
+        ls->f[DBF_FILES] = NULL;
+    }
+    core_mutex_unlock(lib->mutex);
+    core_free(mem);
+}
+
+// ------------------------------------------------------------ generations ----
+// Calls fn for every index file in db_dir (name, kind, generation).
+typedef void (*gen_file_fn)(const library_t *lib, const char *name, int kind, uint32_t gen, void *ctx);
+
+#define DB_NAME_MAX 32
+#define DB_NAMES_MAX 128
+
+static void for_each_db_file(const library_t *lib, gen_file_fn fn, void *ctx) {
+    lfs_dir_t *d = lfs_opendir(lib->db_dir);
+    if (!d) return;
+    // Names first, actions after: removing entries while a directory is read is not portable.
+    char (*names)[DB_NAME_MAX] = core_malloc((size_t)DB_NAMES_MAX * DB_NAME_MAX);
+    uint32_t n = 0;
+    lfs_dirent_t e;
+    while (names && n < DB_NAMES_MAX && lfs_readdir(d, &e)) {
+        int kind;
+        uint32_t gen;
+        if (strlen(e.name) < DB_NAME_MAX && parse_db_name(e.name, &kind, &gen)) {
+            core_strlcpy(names[n++], e.name, DB_NAME_MAX);
+        }
+    }
+    lfs_closedir(d);
+    for (uint32_t i = 0; i < n; i++) {
+        int kind;
+        uint32_t gen;
+        if (parse_db_name(names[i], &kind, &gen)) fn(lib, names[i], kind, gen, ctx);
+    }
+    core_free(names);
+}
+
+static void remove_if_other(const library_t *lib, const char *name, int kind, uint32_t gen, void *ctx) {
+    (void)kind;
+    if (gen == *(const uint32_t *)ctx) return;
+    char path[CORE_PATH_MAX];
+    if ((size_t)snprintf(path, sizeof path, "%s/%s", lib->db_dir, name) < sizeof path) lfs_remove(path);
+}
+
+void lib_remove_other_gens(const library_t *lib, uint32_t keep) {
+    for_each_db_file(lib, remove_if_other, &keep);
+    // The fixed-name layout of index version 1 ("tracks.bin", "tmp/tracks.bin").
+    char path[CORE_PATH_MAX];
+    for (int i = 0; i < DBF_COUNT; i++) {
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", lib->db_dir, g_lib_db_names[i]) < sizeof path) {
+            lfs_remove(path);
+        }
+        if ((size_t)snprintf(path, sizeof path, "%s/tmp/%s", lib->db_dir, g_lib_db_names[i]) < sizeof path) {
+            lfs_remove(path);
+        }
+    }
+    if ((size_t)snprintf(path, sizeof path, "%s/tmp", lib->db_dir) < sizeof path && lfs_exists(path)) {
+        lfs_rmdir(path);
+    }
+}
+
+void lib_remove_gen(const library_t *lib, uint32_t gen) {
+    char path[CORE_PATH_MAX];
+    for (int i = 0; i < DBF_COUNT; i++) {
+        if (lib_db_path(lib, gen, i, path, sizeof path) == CORE_OK) lfs_remove(path);
+    }
+}
+
+typedef struct {
+    uint32_t gen[8], seq[8];
+    uint32_t n;
+} gen_list_t;
+
+static void collect_info(const library_t *lib, const char *name, int kind, uint32_t gen, void *ctx) {
+    (void)name;
+    gen_list_t *l = ctx;
+    if (kind != DBF_INFO || l->n >= CORE_ARRAY_SIZE(l->gen)) return;
+    db_hdr_t h;
+    uint8_t *ib = load_crc_file(lib, DBF_INFO, gen, UINT32_MAX, &h);
+    if (!ib) return;
+    if (h.payload >= sizeof(db_info_t)) {
+        db_info_t in;
+        memcpy(&in, ib, sizeof in);
+        l->gen[l->n] = gen;
+        l->seq[l->n] = in.seq;
+        l->n++;
+    }
+    core_free(ib);
+}
+
+// Loads the complete snapshot with the highest commit sequence and deletes the others: an
+// interrupted commit leaves the old one too, a crashed build leaves files without info.
+static void open_index(library_t *lib) {
+    gen_list_t l;
+    memset(&l, 0, sizeof l);
+    for_each_db_file(lib, collect_info, &l);
+    bool tried[CORE_ARRAY_SIZE(l.gen)] = {false};
+    for (uint32_t k = 0; k < l.n; k++) {
+        uint32_t best = UINT32_MAX;
+        for (uint32_t i = 0; i < l.n; i++) {
+            if (!tried[i] && (best == UINT32_MAX || l.seq[i] > l.seq[best])) best = i;
+        }
+        tried[best] = true;
+        if (snap_load(lib, &lib->snap, l.gen[best]) == CORE_OK) {
+            lib->pub_gen = lib->snap.generation;
+            lib_remove_other_gens(lib, l.gen[best]);
             return;
         }
     }
-    CORE_LOGW(TAG, "finishing an interrupted index update");
-    move_tmp_files(lib);
+    // Nothing loads: the next scan deletes the leftovers before it writes a new index.
 }
 
-int lib_commit_tmp(library_t *lib) {
+int lib_commit(library_t *lib, uint32_t gen, uint32_t seq, uint32_t *idmap, uint32_t n) {
+    db_snap_t ns;
+    memset(&ns, 0, sizeof ns);
+    int r = snap_load(lib, &ns, gen);
+    if (r == CORE_OK && ns.info.seq != seq) {
+        snap_release(&ns);
+        r = CORE_ECORRUPT;
+    }
+    if (r != CORE_OK) {
+        core_free(idmap);
+        return r;
+    }
     core_mutex_lock(lib->mutex);
-    snap_free(lib);  // close the files before replacing them
-    int r = move_tmp_files(lib);
-    int l = snap_load(lib);
+    db_snap_t old = lib->snap;
+    uint32_t *old_map = lib->idmap;
+    lib->snap = ns;
+    lib->idmap = idmap;
+    lib->idmap_n = idmap ? n : 0;
+    lib->idmap_gen = old.generation;
+    lib->idmap_valid = idmap || n == 0;  // an empty old snapshot has no ids to translate
+    lib->pub_gen = gen;
+    cache_invalidate(lib);
     core_mutex_unlock(lib->mutex);
-    return r ? r : l;
+    // Nobody reaches the old snapshot any more: close its files, then delete them.
+    snap_release(&old);
+    core_free(old_map);
+    lib_remove_other_gens(lib, gen);
+    return CORE_OK;
 }
 
 // -------------------------------------------------------------- positions ----
 static void pos_load(library_t *lib) {
     char path[CORE_PATH_MAX], tmp[CORE_PATH_MAX];
-    if (lib_db_path(lib, false, DBF_POSITIONS, path, sizeof path)) return;
+    if (lib_db_path(lib, 0, DBF_POSITIONS, path, sizeof path)) return;
     if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) >= sizeof tmp) return;
     for (int attempt = 0; attempt < 2; attempt++) {
         // A crash between "remove" and "rename" of the atomic save leaves only the .tmp file.
@@ -523,25 +706,32 @@ static void pos_load(library_t *lib) {
     }
 }
 
-static int pos_save(library_t *lib) {
+// Writes positions.bin from a copy of the table (buf: header room + count entries), without
+// the library lock: the audio thread and the list rows never wait for the card here.
+// version orders concurrent saves, so an older copy never overwrites a newer file.
+static int pos_write(library_t *lib, uint8_t *buf, uint32_t count, uint32_t version) {
     char path[CORE_PATH_MAX];
-    if (lib_db_path(lib, false, DBF_POSITIONS, path, sizeof path)) return CORE_EINVAL;
-    lfs_mkdirs(lib->db_dir);
-    size_t payload = lib->pos_count * sizeof(db_pos_t);
-    uint8_t *buf = core_malloc(LIB_HDR_SIZE + payload);
-    if (!buf) return CORE_ENOMEM;
-    db_hdr_t h = {LIB_MAGIC, LIB_VERSION, DBF_POSITIONS, 0, lib->pos_count, (uint32_t)payload,
-                  lib_crc32(0, lib->pos, payload), {0, 0}};
+    if (lib_db_path(lib, 0, DBF_POSITIONS, path, sizeof path)) return CORE_EINVAL;
+    const size_t payload = (size_t)count * sizeof(db_pos_t);
+    db_hdr_t h = {LIB_MAGIC, LIB_VERSION, DBF_POSITIONS, 0, count, (uint32_t)payload,
+                  lib_crc32(0, buf + LIB_HDR_SIZE, payload), {0, 0}};
     memcpy(buf, &h, sizeof h);
-    memcpy(buf + LIB_HDR_SIZE, lib->pos, payload);
-    int r = lfs_write_atomic(path, buf, LIB_HDR_SIZE + payload);
-    core_free(buf);
+    int r = CORE_OK;
+    core_mutex_lock(lib->save_mutex);
+    if ((int32_t)(version - lib->pos_saved) > 0) {
+        lfs_mkdirs(lib->db_dir);
+        r = lfs_write_atomic(path, buf, LIB_HDR_SIZE + payload);
+        if (r == CORE_OK) lib->pos_saved = version;
+    }
+    core_mutex_unlock(lib->save_mutex);
     return r;
 }
 
 int library_save_position(library_t *lib, const char *path, uint32_t position_ms) {
     if (!lib || !path || !*path) return CORE_EINVAL;
     uint64_t h = lib_path_hash64(path);
+    uint8_t *buf = core_malloc(LIB_HDR_SIZE + (size_t)LIB_POS_MAX * sizeof(db_pos_t));
+    if (!buf) return CORE_ENOMEM;
     core_mutex_lock(lib->mutex);
     int found = -1;
     for (uint32_t i = 0; i < lib->pos_count; i++) {
@@ -550,11 +740,11 @@ int library_save_position(library_t *lib, const char *path, uint32_t position_ms
             break;
         }
     }
-    int r = CORE_OK;
+    bool changed = false;
     if (position_ms == 0) {
         if (found >= 0) {
             lib->pos[found] = lib->pos[--lib->pos_count];
-            r = pos_save(lib);
+            changed = true;
         }
     } else if (found < 0 || lib->pos[found].ms != position_ms) {
         if (found < 0) {
@@ -570,9 +760,13 @@ int library_save_position(library_t *lib, const char *path, uint32_t position_ms
         lib->pos[found].hash = h;
         lib->pos[found].ms = position_ms;
         lib->pos[found].stamp = ++lib->pos_stamp;
-        r = pos_save(lib);
+        changed = true;
     }
+    const uint32_t count = lib->pos_count, version = changed ? ++lib->pos_version : 0;
+    if (changed) memcpy(buf + LIB_HDR_SIZE, lib->pos, (size_t)count * sizeof(db_pos_t));
     core_mutex_unlock(lib->mutex);
+    int r = changed ? pos_write(lib, buf, count, version) : CORE_OK;
+    core_free(buf);
     return r;
 }
 
@@ -593,7 +787,7 @@ uint32_t library_load_position(library_t *lib, const char *path) {
 
 // ------------------------------------------------------------ open/close ----
 library_t *library_open(const library_config_t *cfg) {
-    if (!cfg || !cfg->music_root || !cfg->db_dir || strlen(cfg->db_dir) + 20 >= CORE_PATH_MAX) return NULL;
+    if (!cfg || !cfg->music_root || !cfg->db_dir || strlen(cfg->db_dir) + 24 >= CORE_PATH_MAX) return NULL;
     library_t *lib = core_calloc(1, sizeof *lib);
     if (!lib) return NULL;
     core_strlcpy(lib->root, cfg->music_root, sizeof lib->root);
@@ -604,9 +798,10 @@ library_t *library_open(const library_config_t *cfg) {
     lib->throttle = cfg->throttle;
     lib->throttle_user = cfg->throttle_user;
     lib->mutex = core_mutex_create();
+    lib->save_mutex = core_mutex_create();
     lib->cache_mem = core_malloc((size_t)LIB_CACHE_BLOCKS * LIB_BLOCK);
     lib->pos = core_calloc(LIB_POS_MAX, sizeof *lib->pos);
-    if (!lib->mutex || !lib->cache_mem || !lib->pos) {
+    if (!lib->mutex || !lib->save_mutex || !lib->cache_mem || !lib->pos) {
         library_close(lib);
         return NULL;
     }
@@ -614,8 +809,7 @@ library_t *library_open(const library_config_t *cfg) {
         lib->cache[i].data = lib->cache_mem + (size_t)i * LIB_BLOCK;
         lib->cache[i].file = -1;
     }
-    recover_tmp(lib);
-    snap_load(lib);
+    open_index(lib);
     pos_load(lib);
     return lib;
 }
@@ -624,8 +818,10 @@ void library_close(library_t *lib) {
     if (!lib) return;
     if (lib->scanning) CORE_LOGE(TAG, "library_close() during a scan: cancel and wait for library_scan() first");
     snap_free(lib);
+    core_free(lib->idmap);
     core_free(lib->cache_mem);
     core_free(lib->pos);
+    if (lib->save_mutex) core_mutex_destroy(lib->save_mutex);
     if (lib->mutex) core_mutex_destroy(lib->mutex);
     core_free(lib);
 }
@@ -645,6 +841,24 @@ int library_scan(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user
 }
 
 bool library_is_scanning(const library_t *lib) { return lib && lib->scanning; }
+
+uint32_t library_generation(const library_t *lib) { return lib ? lib->pub_gen : 0; }
+
+bool library_translate_ids(library_t *lib, uint32_t *gen, lib_id_t *ids, uint32_t n) {
+    if (!lib || !gen) return false;
+    core_mutex_lock(lib->mutex);
+    const uint32_t cur = lib->snap.generation;
+    bool ok = *gen == cur;
+    if (!ok && lib->idmap_valid && *gen == lib->idmap_gen) {
+        for (uint32_t i = 0; ids && i < n; i++) {
+            if (ids[i] != LIB_ID_NONE) ids[i] = ids[i] < lib->idmap_n ? lib->idmap[ids[i]] : LIB_ID_NONE;
+        }
+        *gen = cur;
+        ok = true;
+    }
+    core_mutex_unlock(lib->mutex);
+    return ok;
+}
 
 uint32_t library_track_count(const library_t *lib) {
     if (!lib) return 0;

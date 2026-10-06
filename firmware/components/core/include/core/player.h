@@ -78,7 +78,7 @@ typedef struct {
     uint32_t bitrate_kbps;
     audio_format_t src_fmt;    // decoded format
     audio_format_t out_fmt;    // format sent to the sink
-    bool bitperfect;           // samples reach the sink unchanged (DSP bypass, no resample, hw volume)
+    bool bitperfect;           // samples reach the DAC unchanged (SINK_CAP_BITPERFECT sink, DSP bypass, no resample)
     uint32_t dsp_flags;        // DSP_FLAG_* incl. DSP_FLAG_RESAMPLE
     float volume_db;           // current volume (hardware or software)
     float volume_max_db;       // user limit (hearing protection)
@@ -140,8 +140,9 @@ void player_cmd_set_volume_db(player_t *p, float db);
 void player_cmd_volume_step(player_t *p, int steps);
 void player_cmd_set_shuffle(player_t *p, bool on);
 void player_cmd_set_repeat(player_t *p, repeat_mode_t mode);
-// sw_volume, volume_db and out_bits are ignored: the player sets them from its volume,
-// the sink capabilities (SINK_CAP_HW_VOLUME) and the negotiated sink format.
+// sw_volume, volume_db and out_bits are ignored: the player sets them from its volume, the
+// sink capabilities (SINK_CAP_HW_VOLUME; SINK_CAP_DITHERS and SINK_CAP_BITPERFECT for the
+// dither resolution, see sink.h) and the negotiated sink format.
 void player_cmd_set_dsp(player_t *p, const dsp_config_t *cfg);
 void player_cmd_set_gapless(player_t *p, bool on);
 void player_cmd_set_sleep_timer(player_t *p, uint32_t minutes);  // 0 = off; fades out over 30 s

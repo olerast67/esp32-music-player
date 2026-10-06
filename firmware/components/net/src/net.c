@@ -7,7 +7,12 @@
 //
 // net_stop() waits for the teardown. Called from the HTTP server task (a handler that
 // switched modes synchronously) it cannot wait for the server to stop itself, so it
-// only signals the worker and returns.
+// only signals the worker and returns CORE_EAGAIN. Long transfers see the stop bit in
+// their read/send loops and end, so httpd_stop() does not wait for a minutes-long upload.
+//
+// Activity: every HTTP request marks the session busy while it runs and stamps its end;
+// net_idle_ms() lets the app hold the auto power-off while the web interface is in use
+// (station mode has no client count).
 #include <string.h>
 
 #include "core/events.h"
@@ -51,6 +56,9 @@ typedef struct {
     uint32_t scan_seen, scan_total, scan_tracks;
     uint32_t scan_last_ms, scan_pending_until_ms;
     bool reboot_pending;
+    uint32_t requests_active;
+    bool request_seen;
+    uint32_t request_end_ms;
 } net_state_t;
 
 static net_state_t s;
@@ -125,6 +133,40 @@ void net_status(wifi_status_t *out) {
     *out = s.status;
     taskEXIT_CRITICAL(&s_mux);
 }
+
+// ============================================================ activity ====
+
+void net_activity_begin(void) {
+    taskENTER_CRITICAL(&s_mux);
+    s.requests_active++;
+    s.request_seen = true;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+void net_activity_end(void) {
+    const uint32_t now = now_ms();
+    taskENTER_CRITICAL(&s_mux);
+    if (s.requests_active) s.requests_active--;
+    s.request_end_ms = now;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+uint32_t net_idle_ms(void) {
+    const uint32_t now = now_ms();
+    uint32_t idle;
+    taskENTER_CRITICAL(&s_mux);
+    if (!s.running || !s.request_seen) {
+        idle = UINT32_MAX;
+    } else if (s.requests_active) {
+        idle = 0;
+    } else {
+        idle = now - s.request_end_ms;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return idle;
+}
+
+bool net_stopping(void) { return s_init_state == 2 && (xEventGroupGetBits(s.bits) & NET_BIT_STOP) != 0; }
 
 // ======================================================== library scans ====
 
@@ -292,6 +334,10 @@ int net_start(const net_config_t *cfg) {
     while (n > 1 && s.state_dir[n - 1] == '/') s.state_dir[--n] = 0;
     s.cfg.music_root = s.music_root;
     s.cfg.state_dir = s.state_dir;
+    taskENTER_CRITICAL(&s_mux);
+    s.requests_active = 0;
+    s.request_seen = false;
+    taskEXIT_CRITICAL(&s_mux);
 
     s.running = true;
     if (xTaskCreatePinnedToCore(worker, "net", NET_WORKER_STACK, NULL, NET_WORKER_PRIO, &s.worker, NET_WORKER_CORE) !=
@@ -306,20 +352,24 @@ int net_start(const net_config_t *cfg) {
     return CORE_OK;
 }
 
-void net_stop(void) {
+int net_stop(void) {
     globals_init();
     xSemaphoreTake(s.lock, portMAX_DELAY);
     if (!s.running) {
         xSemaphoreGive(s.lock);
-        return;
+        return CORE_OK;
     }
     xEventGroupSetBits(s.bits, NET_BIT_STOP);
     const bool async = http_in_server_task() || xTaskGetCurrentTaskHandle() == s.worker;
     xSemaphoreGive(s.lock);
     if (async) {
         ESP_LOGW(NET_TAG, "net_stop from the HTTP server task: teardown continues in the background");
-        return;
+        return CORE_EAGAIN;
     }
-    if (xSemaphoreTake(s.done, pdMS_TO_TICKS(NET_STOP_TIMEOUT_MS)) != pdTRUE)
+    if (xSemaphoreTake(s.done, pdMS_TO_TICKS(NET_STOP_TIMEOUT_MS)) != pdTRUE) {
         ESP_LOGE(NET_TAG, "Wi-Fi teardown did not finish in %d ms", NET_STOP_TIMEOUT_MS);
+        return CORE_EAGAIN;
+    }
+    // The token of this stop is consumed; a later net_start() must not wait for it.
+    return CORE_OK;
 }

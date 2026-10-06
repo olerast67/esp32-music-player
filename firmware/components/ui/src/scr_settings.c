@@ -166,7 +166,7 @@ static const ui_menu_item_t sound_items[] = {
     {.icon = ICON_POWER, .text = TR_START_VOLUME, .kind = MI_NUMBER, .target = &num_vstart},
     {.icon = ICON_BLUETOOTH, .text = TR_BT_SBC_XQ, .kind = MI_TOGGLE, .get = xq_get, .set = xq_set},
 };
-const ui_menu_page_t ui_page_sound = {TR_SOUND, sound_items, CORE_ARRAY_SIZE(sound_items), true};
+const ui_menu_page_t ui_page_sound = {TR_SOUND, sound_items, CORE_ARRAY_SIZE(sound_items), true, false};
 
 // ---------------------------------------------------------------------------
 // Display
@@ -261,7 +261,7 @@ static const ui_menu_item_t display_items[] = {
     {.icon = ICON_IMAGE, .text = TR_THEME, .kind = MI_CHOICE, .target = &choice_theme},
     {.icon = ICON_LANGUAGE, .text = TR_LANGUAGE, .kind = MI_CHOICE, .target = &choice_lang},
 };
-const ui_menu_page_t ui_page_display = {TR_DISPLAY, display_items, CORE_ARRAY_SIZE(display_items), true};
+const ui_menu_page_t ui_page_display = {TR_DISPLAY, display_items, CORE_ARRAY_SIZE(display_items), true, false};
 
 // ---------------------------------------------------------------------------
 // Controls
@@ -312,7 +312,7 @@ static const ui_menu_item_t controls_items[] = {
     {.icon = ICON_MICROPHONE, .text = TR_HEADSET_BUTTONS, .kind = MI_TOGGLE, .get = headset_get,
      .set = headset_set},
 };
-const ui_menu_page_t ui_page_controls = {TR_CONTROLS, controls_items, CORE_ARRAY_SIZE(controls_items), true};
+const ui_menu_page_t ui_page_controls = {TR_CONTROLS, controls_items, CORE_ARRAY_SIZE(controls_items), true, false};
 
 // ---------------------------------------------------------------------------
 // System
@@ -384,7 +384,7 @@ static const ui_menu_item_t system_items[] = {
      .set = reconnect_set},
     {.icon = ICON_SYNC, .text = TR_REBOOT, .kind = MI_ACTION, .action = do_reboot},
 };
-const ui_menu_page_t ui_page_system = {TR_SYSTEM, system_items, CORE_ARRAY_SIZE(system_items), true};
+const ui_menu_page_t ui_page_system = {TR_SYSTEM, system_items, CORE_ARRAY_SIZE(system_items), true, false};
 
 // ---------------------------------------------------------------------------
 // Memory card
@@ -469,7 +469,7 @@ static const ui_menu_item_t card_items[] = {
     {.icon = ICON_LAYERS, .text = TR_REBUILD_LIBRARY, .kind = MI_ACTION, .action = do_rebuild},
     {.icon = ICON_WARNING, .text = TR_FORMAT_CARD, .kind = MI_ACTION, .action = ui_card_format_flow},
 };
-const ui_menu_page_t ui_page_card = {TR_CARD, card_items, CORE_ARRAY_SIZE(card_items), true};
+const ui_menu_page_t ui_page_card = {TR_CARD, card_items, CORE_ARRAY_SIZE(card_items), true, true};
 
 // ---------------------------------------------------------------------------
 // About
@@ -528,7 +528,7 @@ static const ui_menu_item_t about_items[] = {
     INFO_ROW(ICON_BAT_3, TR_BATTERY, v_battery),
     {.icon = ICON_FILE, .text = TR_LICENSES, .kind = MI_OPEN, .action = open_licenses},
 };
-const ui_menu_page_t ui_page_about = {TR_ABOUT_PLAYER, about_items, CORE_ARRAY_SIZE(about_items), true};
+const ui_menu_page_t ui_page_about = {TR_ABOUT_PLAYER, about_items, CORE_ARRAY_SIZE(about_items), true, true};
 
 // ---------------------------------------------------------------------------
 // Settings root
@@ -547,4 +547,4 @@ static const ui_menu_item_t settings_items[] = {
     {.icon = ICON_COG, .text = TR_SYSTEM, .kind = MI_SUBMENU, .target = &ui_page_system},
     {.icon = ICON_INFO, .text = TR_ABOUT_PLAYER, .kind = MI_SUBMENU, .target = &ui_page_about},
 };
-const ui_menu_page_t ui_page_settings = {TR_SETTINGS, settings_items, CORE_ARRAY_SIZE(settings_items), true};
+const ui_menu_page_t ui_page_settings = {TR_SETTINGS, settings_items, CORE_ARRAY_SIZE(settings_items), true, false};

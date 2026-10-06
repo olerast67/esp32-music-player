@@ -53,6 +53,18 @@ TEST(version_tag_matches) {
     CHECK(app_version_tag_matches("9.9.9-dev+0123abc.pro", "pro"));
 }
 
+TEST(boot_action) {
+    CHECK_EQ_INT(app_boot_action(false, "0.1.0+lite", "lite"), APP_BOOT_RUN);
+    CHECK_EQ_INT(app_boot_action(false, "0.1.0+lite", "pro"), APP_BOOT_WRONG_TAG);
+    CHECK_EQ_INT(app_boot_action(false, "0.1.0", "lite"), APP_BOOT_WRONG_TAG);
+    CHECK_EQ_INT(app_boot_action(true, "0.2.0+lite", "lite"), APP_BOOT_CONFIRM_LATER);
+    // A Pro build tagged "+lite" (stale build directory) running on its own board table.
+    CHECK_EQ_INT(app_boot_action(true, "0.2.0+lite", "pro"), APP_BOOT_ROLL_BACK);
+    CHECK_EQ_INT(app_boot_action(true, "0.2.0", "pro"), APP_BOOT_ROLL_BACK);
+    CHECK_EQ_INT(app_boot_action(true, NULL, "pro"), APP_BOOT_ROLL_BACK);
+    CHECK_EQ_INT(app_boot_action(true, "0.2.0+pro", NULL), APP_BOOT_ROLL_BACK);
+}
+
 // ------------------------------------------------------------ image header ----
 static void make_image(uint8_t *img, uint16_t chip, const char *version, const char *project) {
     memset(img, 0, APP_IMG_HEAD_LEN);
@@ -131,20 +143,6 @@ TEST(dsp_config_from_settings) {
     CHECK(!c.sw_volume);
 }
 
-TEST(bt_volume_mapping) {
-    CHECK_NEAR(app_bt_volume_to_db(0), -100.0, 1e-6);
-    CHECK_NEAR(app_bt_volume_to_db(-5), -100.0, 1e-6);
-    CHECK_NEAR(app_bt_volume_to_db(127), 0.0, 1e-6);
-    CHECK_NEAR(app_bt_volume_to_db(300), 0.0, 1e-6);
-    CHECK_NEAR(app_bt_volume_to_db(1), -60.0 + 60.0 / 127.0, 1e-4);
-    float prev = -1000.0f;
-    for (int v = 0; v <= 127; v++) {
-        float db = app_bt_volume_to_db(v);
-        CHECK(db > prev);  // strictly increasing
-        prev = db;
-    }
-}
-
 // ------------------------------------------------------------------- power ----
 static battery_status_t batt(uint8_t pct, float volts, bool charging) {
     battery_status_t b;
@@ -208,6 +206,35 @@ TEST(auto_off) {
     app_autooff_activity(&a, 0xFFFFFF00u);
     CHECK(!app_autooff_due(&a, 0x100u, 1));
     CHECK(app_autooff_due(&a, 0xFFFFFF00u + 60000u, 1));
+}
+
+TEST(auto_off_hold) {
+    CHECK(!app_autooff_hold(NULL));
+    app_autooff_hold_t h = {.web_idle_ms = UINT32_MAX};
+    CHECK(!app_autooff_hold(&h));  // wired or Bluetooth, nothing else going on
+    h.usb_reader = true;
+    CHECK(app_autooff_hold(&h));
+    h.usb_reader = false;
+    // Outside Wi-Fi mode the web counters mean nothing.
+    h.web_idle_ms = 0;
+    h.wifi_clients = 2;
+    CHECK(!app_autooff_hold(&h));
+    h.wifi_mode = true;
+    h.wifi_clients = 0;
+    h.web_idle_ms = UINT32_MAX;  // station mode, nobody has opened the page
+    CHECK(!app_autooff_hold(&h));
+    h.wifi_starting = true;
+    CHECK(app_autooff_hold(&h));
+    h.wifi_starting = false;
+    h.wifi_clients = 1;  // a phone on our access point
+    CHECK(app_autooff_hold(&h));
+    h.wifi_clients = 0;
+    h.web_idle_ms = 0;  // a request runs (a 40-minute upload in station mode)
+    CHECK(app_autooff_hold(&h));
+    h.web_idle_ms = APP_WEB_IDLE_HOLD_MS - 1;  // an open page polls every second
+    CHECK(app_autooff_hold(&h));
+    h.web_idle_ms = APP_WEB_IDLE_HOLD_MS;  // page closed two minutes ago
+    CHECK(!app_autooff_hold(&h));
 }
 
 TEST(cpu_boost) {
@@ -536,8 +563,9 @@ TEST(cover_scaler_limits) {
     free(m);
 }
 
-TEST_MAIN(RUN(version_board_tag) RUN(version_tag_matches) RUN(image_check) RUN(dsp_config_from_settings)
-              RUN(bt_volume_mapping) RUN(battery_policy) RUN(auto_off) RUN(cpu_boost) RUN(scan_pacing) RUN(paths)
+TEST_MAIN(RUN(version_board_tag) RUN(version_tag_matches) RUN(boot_action) RUN(image_check)
+              RUN(dsp_config_from_settings) RUN(battery_policy) RUN(auto_off) RUN(auto_off_hold) RUN(cpu_boost)
+                  RUN(scan_pacing) RUN(paths)
                   RUN(eq_preset_names) RUN(utf8_complete_len) RUN(ra_next_read) RUN(ra_ring_basic)
                       RUN(ra_ring_model) RUN(cover_scaler_matches_reference) RUN(cover_scaler_colors)
                           RUN(cover_scaler_limits))

@@ -463,16 +463,28 @@ void net_ap_ssid(const char *device_name, const uint8_t mac[6], char *out, size_
     memcpy(out + n, suffix, sl + 1);
 }
 
-void net_random_digits(char *out, size_t n, uint32_t (*rng)(void *user), void *user) {
+void net_random_chars(char *out, size_t n, const char *alphabet, uint32_t (*rng)(void *user), void *user) {
     if (!out) return;
+    const size_t k = alphabet ? strlen(alphabet) : 0;
+    if (!k || !rng) {
+        out[0] = 0;
+        return;
+    }
+    // Largest accepted value: the count of accepted values (lim + 1) is a multiple of k, so
+    // every character is equally likely (rejection sampling).
+    const uint32_t lim = UINT32_MAX - (uint32_t)((((uint64_t)UINT32_MAX) + 1u) % k);
     for (size_t i = 0; i < n; i++) {
         uint32_t r;
         do {
             r = rng(user);
-        } while (r >= 4294967290u);  // 429496729 * 10: keeps the digits uniform
-        out[i] = (char)('0' + r % 10u);
+        } while (r > lim);
+        out[i] = alphabet[r % k];
     }
     out[n] = 0;
+}
+
+void net_random_digits(char *out, size_t n, uint32_t (*rng)(void *user), void *user) {
+    net_random_chars(out, n, "0123456789", rng, user);
 }
 
 // =================================================================== clock ====

@@ -39,7 +39,11 @@ static const char *TAG = "storage";
 #define ST_INFO_MS 30000u
 #define ST_INFO_AFTER_WRITE_MS 3000u
 #define ST_ALLOC_UNIT (32u * 1024u)
-#define ST_MAX_FILES 8
+// Files open at the same time: the library keeps 3 db files open, a scan 2 writers and a tag
+// read, the readahead 2 tracks (current and gapless next), plus state and settings saves,
+// cover art, CUE sheet, scrobble log, Bluetooth device list and web transfers. Each slot is
+// a FIL with its 4 KiB sector buffer, in PSRAM (CONFIG_FATFS_ALLOC_PREFER_EXTRAM): ~4.2 KiB.
+#define ST_MAX_FILES 20
 #define ST_FORMAT_WAIT_MS (15u * 60u * 1000u)
 
 static struct {
@@ -60,6 +64,7 @@ static struct {
     // cached status
     portMUX_TYPE mux;
     storage_status_t cache;
+    volatile bool powered_down;  // storage_power_down(): no more mounts until the reset
 } S = {.mux = portMUX_INITIALIZER_UNLOCKED};
 
 static bool time_reached(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
@@ -325,8 +330,12 @@ void storage_init(const board_config_t *board, bool sdmmc_4bit) {
 }
 
 void storage_service(uint32_t now) {
-    if (!S.b || !S.lock) return;
+    if (!S.b || !S.lock || S.powered_down) return;
     xSemaphoreTake(S.lock, portMAX_DELAY);
+    if (S.powered_down) {
+        xSemaphoreGive(S.lock);
+        return;
+    }
     if (S.format_req) {
         S.format_req = false;
         S.format_result = do_format();
@@ -368,6 +377,32 @@ void storage_service(uint32_t now) {
     case STORAGE_USB:
         break;
     }
+    xSemaphoreGive(S.lock);
+}
+
+void storage_power_down(uint32_t timeout_ms) {
+    if (!S.lock) return;
+    // Nothing may read the card any more: pending and later reads fail at once, and a read in
+    // flight ends before FatFs goes away under it.
+    readahead_abort_all();
+    if (!readahead_wait_quiet(timeout_ms)) {
+        ESP_LOGW(TAG, "a card read is still running: powering down without unmounting");
+        S.powered_down = true;
+        return;
+    }
+    if (xSemaphoreTake(S.lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        ESP_LOGW(TAG, "card busy: powering down without unmounting");
+        S.powered_down = true;
+        return;
+    }
+    S.powered_down = true;
+    if (S.state == STORAGE_MOUNTED || S.card) {
+        // The session state and the settings were saved before; this flushes FatFs and stops
+        // the SD host, so the card can lose its supply in a quiet state.
+        unmount_card();
+        ESP_LOGI(TAG, "card unmounted for power off");
+    }
+    if (S.state != STORAGE_USB) S.state = STORAGE_ABSENT;
     xSemaphoreGive(S.lock);
 }
 

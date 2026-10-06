@@ -6,7 +6,7 @@ Russian version: [README.md](README.md).
 
 ## Parts of the design
 
-Pro consists of a main board and an audio board on one connector. The audio board can be replaced without replacing the main board, and the IEM audio board also connects to Lite.
+Pro consists of a main board and an audio board on one connector. The audio board can be replaced without replacing the main board. The audio boards do not connect to Lite: the CS43131 and CS43198 need an MCLK, the classic ESP32 outputs it only on GPIO0, GPIO1 or GPIO3, and on Lite these pins carry the BOOT button and the UART ([details](../lite/README.en.md#sound-quality)).
 
 | Block | Decision |
 |---|---|

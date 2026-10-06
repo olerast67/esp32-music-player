@@ -88,7 +88,8 @@ typedef struct {
     struct {
         board_expander_t type;
         uint8_t addr;           // 7-bit I2C address
-        int8_t int_gpio;        // -1 = polled
+        int8_t int_gpio;        // INT line (open drain, low after an input changed; needs a pull-up),
+                                // -1 = polled only
     } expander;
 
     struct {
@@ -113,7 +114,7 @@ typedef struct {
     int8_t usb_detect;          // VBUS sense, -1 if none
     bool usb_detect_active_high;  // level of usb_detect while USB power is present (VBUS divider: high)
     int8_t light_sensor_adc;    // -1 if none (Pro uses I2C LTR-303)
-    int8_t wake_gpio;           // RTC GPIO used to wake from deep sleep (usually BTN_PLAY or BTN_SELECT)
+    int8_t wake_gpio;           // RTC GPIO that wakes from deep sleep on low: a key, or the expander INT
     uint8_t flash_mb;           // 8 or 16
 } board_config_t;
 

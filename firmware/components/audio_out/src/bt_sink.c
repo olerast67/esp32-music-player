@@ -2,10 +2,16 @@
 // Bluetooth audio sink: the player writes Q31 at 44.1 kHz, the sink reduces it to 16 bits
 // with TPDF dither into a PSRAM FIFO (~300 ms), and the A2DP data callback of the Bluedroid
 // internal SBC encoder pulls from that FIFO, filling silence when it runs dry.
+//
+// The sink dithers (SINK_CAP_DITHERS: the player's DSP stays at Q31, one dither in total) and
+// handles the volume (SINK_CAP_HW_VOLUME): bt.c sends it to headphones with AVRCP absolute
+// volume and sets the sink gain to 0 dB, or sets the sink gain to the volume for headphones
+// without it. The gain is applied before the dither, in the same pass.
 #include <stdatomic.h>
 #include <string.h>
 
 #include "bt_internal.h"
+#include "bt_volume.h"
 #include "core/base.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -20,6 +26,8 @@ static SemaphoreHandle_t s_space;  // given by the consumer after it frees space
 static atomic_bool s_open;
 static atomic_bool s_paused;
 static _Atomic uint32_t s_last_write_ms;
+static _Atomic int32_t s_gain_q30 = PCM_FIFO_GAIN_UNITY;
+static atomic_bool s_discard;
 static uint32_t s_dither = 0x1234567u;  // audio task only
 static audio_sink_t s_sink;
 
@@ -41,6 +49,8 @@ int bt_sink_init(void) {
     }
     atomic_store(&s_open, false);
     atomic_store(&s_paused, false);
+    atomic_store(&s_discard, false);
+    atomic_store(&s_gain_q30, PCM_FIFO_GAIN_UNITY);
     s_fifo_ready = true;
     return CORE_OK;
 }
@@ -57,6 +67,10 @@ void bt_sink_deinit(void) {
 }
 
 bool bt_sink_is_open(void) { return atomic_load(&s_open); }
+
+void bt_sink_set_gain_db(float db) { atomic_store(&s_gain_q30, bt_volume_gain_q30(db)); }
+
+void bt_sink_discard(void) { atomic_store(&s_discard, true); }
 bool bt_sink_is_paused(void) { return atomic_load(&s_paused); }
 
 void bt_sink_get_stats(bt_audio_stats_t *out) {
@@ -80,6 +94,7 @@ int32_t bt_sink_data_cb(uint8_t *buf, int32_t len) {
         memset(buf, 0, (size_t)len);
         return len;
     }
+    if (atomic_exchange(&s_discard, false)) pcm_fifo_discard(&s_fifo);
     bool idle = (uint32_t)(now_ms() - atomic_load(&s_last_write_ms)) > BT_PRODUCER_IDLE_MS;
     pcm_fifo_read(&s_fifo, (int16_t *)(void *)buf, frames, idle);
     if ((uint32_t)len > frames * 4u) memset(buf + frames * 4u, 0, (size_t)len - frames * 4u);
@@ -126,7 +141,8 @@ static int32_t bts_write(audio_sink_t *s, const int32_t *pcm, uint32_t frames, u
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     uint32_t done = 0;
     for (;;) {
-        done += pcm_fifo_write_q31(&s_fifo, pcm + (size_t)done * 2u, frames - done, &s_dither);
+        done += pcm_fifo_write_q31_gain(&s_fifo, pcm + (size_t)done * 2u, frames - done, &s_dither,
+                                        atomic_load(&s_gain_q30));
         if (done >= frames) break;
         int64_t left_us = deadline - esp_timer_get_time();
         if (left_us <= 0) break;
@@ -153,8 +169,10 @@ static void bts_flush(audio_sink_t *s) {
 
 static int bts_set_volume_db(audio_sink_t *s, float db) {
     (void)s;
-    (void)db;
-    return -1;  // headphone volume goes through bt_audio_set_volume() (AVRCP absolute volume)
+    // Headphones with absolute volume get it over AVRCP, others through the sink gain (bt.c
+    // decides; until then the gain keeps its last value).
+    bt_core_volume(db);
+    return CORE_OK;
 }
 
 static uint32_t bts_buffered_frames(audio_sink_t *s) {
@@ -180,9 +198,7 @@ static void bts_close(audio_sink_t *s) {
 audio_sink_t *bt_audio_sink(void) {
     if (!bt_audio_is_initialized() || !s_fifo_ready) return NULL;
     s_sink.name = "bluetooth";
-    // No SINK_CAP_HW_VOLUME: the player keeps software volume unless the platform routes
-    // volume to bt_audio_set_volume() for headphones with absolute volume.
-    s_sink.caps = 0;
+    s_sink.caps = SINK_CAP_HW_VOLUME | SINK_CAP_DITHERS;
     s_sink.ctx = NULL;
     s_sink.negotiate = bts_negotiate;
     s_sink.open = bts_open;

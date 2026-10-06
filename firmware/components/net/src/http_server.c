@@ -255,6 +255,7 @@ int net_body_read(net_req_t *r, char *buf, size_t len) {
     if (len > left) len = left;
     if (len == 0) return 0;
     for (int tries = 0;; tries++) {
+        if (net_stopping()) return -1;  // Wi-Fi mode ends: the upload fails like a lost client
         const int n = httpd_req_recv(r->req, buf, len);
         if (n > 0) {
             r->body_read += (size_t)n;
@@ -339,6 +340,7 @@ void *net_alloc_io_buffer(size_t want, size_t min, size_t *got) {
 static bool send_all(httpd_req_t *req, const char *data, size_t len) {
     int timeouts = 0;
     while (len) {
+        if (net_stopping()) return false;  // Wi-Fi mode ends: do not hold up the teardown
         const int n = httpd_send(req, data, len);
         if (n > 0) {
             data += n;
@@ -426,8 +428,7 @@ static esp_err_t send_static_error(httpd_req_t *req, const char *status, const c
     return httpd_resp_sendstr(req, json);
 }
 
-static esp_err_t api_dispatch(httpd_req_t *req) {
-    s_server_task = xTaskGetCurrentTaskHandle();
+static esp_err_t api_dispatch_req(httpd_req_t *req) {
     const size_t n = uri_path_len(req->uri);
     const route_t *route = NULL;
     char allow[40] = "";
@@ -495,10 +496,18 @@ static esp_err_t api_dispatch(httpd_req_t *req) {
     return res;
 }
 
+// Every request counts as use of the web interface (auto power-off, net_idle_ms).
+static esp_err_t api_dispatch(httpd_req_t *req) {
+    s_server_task = xTaskGetCurrentTaskHandle();
+    net_activity_begin();
+    const esp_err_t res = api_dispatch_req(req);
+    net_activity_end();
+    return res;
+}
+
 // ======================================================== static files ====
 
-static esp_err_t static_get(httpd_req_t *req) {
-    s_server_task = xTaskGetCurrentTaskHandle();
+static esp_err_t static_get_req(httpd_req_t *req) {
     const size_t n = uri_path_len(req->uri);
     if (path_is(req->uri, n, "/favicon.ico")) {
         // index.html declares an empty icon; old bookmarks and some browsers still ask.
@@ -529,6 +538,14 @@ static esp_err_t static_get(httpd_req_t *req) {
     if (a.gzip) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_type(req, a.mime);
     return httpd_resp_send(req, (const char *)a.data, (ssize_t)a.size);
+}
+
+static esp_err_t static_get(httpd_req_t *req) {
+    s_server_task = xTaskGetCurrentTaskHandle();
+    net_activity_begin();
+    const esp_err_t res = static_get_req(req);
+    net_activity_end();
+    return res;
 }
 
 // Methods other than GET on non-API paths.

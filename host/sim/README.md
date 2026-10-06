@@ -17,7 +17,7 @@ One command per line, `#` starts a comment.
 
 | Command | Effect |
 |---|---|
-| `open <screen>` | `home`, `now_playing`, `music`, `artists`, `albums`, `tracks`, `genres`, `recent`, `audiobooks`, `folders`, `playlists`, `queue`, `bluetooth`, `settings`, `sound`, `eq`, `display`, `controls`, `system`, `card`, `about`, `wifi`, `signal_path`; system screens `splash`, `no_card`, `card_error`, `usb`, `low_battery`, `efuse` |
+| `open <screen>` | `home`, `now_playing`, `music`, `artists`, `albums`, `tracks`, `genres`, `recent`, `audiobooks`, `folders`, `playlists`, `queue`, `bluetooth`, `settings`, `sound`, `eq`, `display`, `controls`, `system`, `card`, `about`, `wifi`, `signal_path`; system screens `splash`, `no_card`, `card_error`, `usb`, `low_battery`, `efuse`; `boot` replays the start-up (splash until the first card report) |
 | `folder <path>` | folder browser at a path, e.g. `folder /sdcard/Music/Pink Floyd` |
 | `key <name> [count]` | `select`, `select_long`, `back`, `back_long`, `play`, `play_long`, `next`, `prev`, `next_long`, `prev_long`, `vol_up`, `vol_down`, `hold_on`, `hold_off`, `wake` |
 | `rotate <steps>` | wheel; negative is counter-clockwise, 4 and more count as fast scrolling |
@@ -36,6 +36,6 @@ One command per line, `#` starts a comment.
 - `sim_main.c`: the `player_sim` command.
 - `lv_conf.h`: LVGL for the host. Object and heap integrity checks are on, so misuse of LVGL objects fails loudly here rather than on the device.
 - `scripts/tour.txt`: the screenshots in `docs/screenshots`.
-- `tests/test_ui_text.c`: strings, plurals, numbers, UTF-8, ellipsis and word wrap with the real fonts.
-- `tests/test_ui_screens.c`: scenarios (playback from the library, quick menu, playlists, queue, settings, screen timeout, Hold, card and USB events, Bluetooth, audiobook resume), a leak check and 4000 random key presses.
-- `../fake/`: demo catalogue (about 60 artists, 117 albums, two audiobooks, playlists), fake player, library, folders, playlists and the `ui_model_t` stubs, generated cover art.
+- `tests/test_ui_text.c`: strings, plurals, numbers, UTF-8, ellipsis and word wrap with the real fonts; every text colour of the three themes keeps 4.5:1 contrast.
+- `tests/test_ui_screens.c`: scenarios (playback from the library, quick menu, playlists and CUE sheets, queue, settings, screen timeout, Hold, boot and card events, a full screen stack, USB and battery, Bluetooth, audiobook bookmarks, library screens across a rescan, covers with the screen off, scan progress, queue windows), a leak check and 4000 random key presses.
+- `../fake/`: demo catalogue (about 60 artists, 117 albums, two audiobooks, playlists), fake player, library, folders, playlists and the `ui_model_t` stubs, generated cover art. `fake_library_renumber()` moves artist, album and genre ids the way a rescan of the real index does; `fake_card_present()` sets the card state without the storage event.

@@ -206,6 +206,8 @@
       <a href="https://github.com/olerast67/esp32-music-player/blob/main/hardware/lite/README.md"><span data-lang="ru">Сборка Lite</span><span data-lang="en">Lite build guide</span></a> ·
       <a href="https://github.com/olerast67/esp32-music-player/blob/main/docs/guide/flashing.md"><span data-lang="ru">Другие способы прошивки</span><span data-lang="en">Other ways to flash</span></a> ·
       <a href="https://github.com/olerast67/esp32-music-player/releases"><span data-lang="ru">Релизы</span><span data-lang="en">Releases</span></a>
+      <span id="licenses-link" hidden> ·
+        <a href="licenses.txt"><span data-lang="ru">Лицензии компонентов прошивки</span><span data-lang="en">Licenses of the firmware components</span></a></span>
     </p>
     <p data-lang="ru">Прошивка распространяется под лицензией Apache-2.0. Запись выполняет ESP Web Tools 10.4.0 (Apache-2.0).</p>
     <p data-lang="en">The firmware is licensed under Apache-2.0. Flashing is done by ESP Web Tools 10.4.0 (Apache-2.0).</p>
@@ -261,6 +263,14 @@
         .then(function (head) { if (!head.ok) markMissing(card); })
         .catch(function () { markMissing(card); });
     });
+
+    // The release puts the notices and license texts of the firmware next to the page
+    // (tools/release/make_release.py site); the template page in the repository has none.
+    if (location.protocol !== "file:") {
+      fetch("licenses.txt", { method: "HEAD", cache: "no-store" })
+        .then(function (res) { if (res.ok) document.getElementById("licenses-link").hidden = false; })
+        .catch(function () { /* no license file next to this copy of the page */ });
+    }
   })();
 </script>
 </body>

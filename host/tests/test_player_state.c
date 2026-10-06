@@ -3,6 +3,7 @@
 // - save/restore round trip: queue (with a CUE range) in shuffled order and its original
 //   order, index, position, volume, repeat; restored paused at the position (or playing)
 // - library entries are saved as paths and resolved back to ids (with and without the index)
+// - library ids in the queue, the status and a save follow a rescan that renumbers them
 // - a 20 000-entry queue, missing state, recovery of an interrupted replace
 // - an unchanged queue is not rewritten (only player.ini), an edited or deleted one is
 // - Rockbox .scrobbler.log: header, L/S rating, timestamps; deferred while the clock is unset
@@ -13,9 +14,12 @@
 #if defined(_WIN32)
 #include <direct.h>
 #define mkdir_(p) _mkdir(p)
+#define rmdir_(p) _rmdir(p)
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #define mkdir_(p) mkdir(p, 0775)
+#define rmdir_(p) rmdir(p)
 #endif
 
 #include "../cli/player_sinks.h"
@@ -445,6 +449,122 @@ TEST(library_ids_roundtrip) {
     mem_sink_free(&m);
 }
 
+// A rescan renumbers the library ids (scan order): files added in a folder that sorts first
+// move every id after them. The queue, the status, a save and "next" follow the files.
+TEST(queue_follows_rescan) {
+    mkdir_(TMP "/lib2");
+    mkdir_(TMP "/lib2/music");
+    mkdir_(TMP "/lib2/music/b");
+    for (int v = 0; v < 2; v++) {  // albums "added" by an earlier run
+        char f[96];
+        for (int k = 0; k < 2; k++) {
+            snprintf(f, sizeof f, TMP "/lib2/music/a%d/%d.wav", v, k);
+            remove(f);
+        }
+        snprintf(f, sizeof f, TMP "/lib2/music/a%d", v);
+        rmdir_(f);
+    }
+    static const char *titles[3] = {"Alpha", "Beta", "Gamma"};
+    char paths[3][96];
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof paths[i], TMP "/lib2/music/b/%d.wav", i + 1);
+        char track[8];
+        snprintf(track, sizeof track, "%d", i + 1);
+        wavgen_tags_t tags = {titles[i], "Band", "Disc", track};
+        wavgen_write(paths[i], RATE, 1, 16, 4000, tone_gen, NULL, &tags);
+    }
+    library_config_t lc = {TMP "/lib2/music", TMP "/lib2/db", false, NULL, NULL};
+    library_t *lib = library_open(&lc);
+    CHECK(lib != NULL);
+    if (!lib) return;
+    CHECK_EQ_INT(library_scan(lib, true, NULL, NULL), CORE_OK);
+    // 1500 entries: the translation takes several loop iterations (512 per slice).
+    enum { N = 1500 };
+    static lib_id_t many[N];
+
+    for (int variant = 0; variant < 2; variant++) {
+        lib_id_t ids[3];
+        for (int i = 0; i < 3; i++) ids[i] = library_find_path(lib, paths[i]);
+        for (int i = 0; i < N; i++) many[i] = ids[i % 3];
+        const char *dir = variant ? TMP "/state6" : TMP "/state5";
+        mem_sink_t m;
+        mem_sink_init(&m, "mem", SINK_CAP_BITPERFECT);
+        m.discard = true;
+        player_t *p = new_player(&m, dir, lib, false);
+        player_cmd_play_tracks(p, many, N, 0, false);
+        player_cmd_pause(p);  // the sink takes everything at once: stay on the first entry
+        player_run_once(p);
+        player_status_t st = status_of(p);
+        CHECK_STR(st.title, "Alpha");
+        // New album in a folder scanned before "b".
+        char np[2][96];
+        for (int k = 0; k < 2; k++) {
+            snprintf(np[k], sizeof np[k], TMP "/lib2/music/a%d/%d.wav", variant, k);
+            char d[96];
+            snprintf(d, sizeof d, TMP "/lib2/music/a%d", variant);
+            mkdir_(d);
+            wavgen_tags_t tags = {k ? "New B" : "New A", "Other", "New", "1"};
+            wavgen_write(np[k], RATE, 1, 16, 4000, tone_gen, NULL, &tags);
+        }
+        CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
+        CHECK(library_find_path(lib, paths[0]) != ids[0]);  // the ids really moved
+        if (variant == 1) {
+            // Saved before the audio loop translated anything: the file still names the files.
+            CHECK_EQ_INT(player_save_state(p), CORE_OK);
+            char *q = read_file(TMP "/state6/queue.m3u8");
+            CHECK(q && strstr(q, "b/1.wav") && strstr(q, "b/2.wav") && !strstr(q, "/a1/"));
+            free(q);
+            // An entry added while the translation runs.
+            run_n(p, 1);
+            queue_item_t add;
+            memset(&add, 0, sizeof add);
+            add.track_id = library_find_path(lib, paths[2]);
+            player_cmd_enqueue(p, &add, 1, true);
+        }
+        run_n(p, 8);
+        const uint32_t count = player_queue_count(p);
+        CHECK_EQ_INT(count, N + (uint32_t)variant);
+        int bad = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            queue_item_t q;
+            const char *want = variant && i == 1 ? paths[2] : paths[(i - (variant && i > 1 ? 1 : 0)) % 3];
+            if (player_queue_get(p, i, &q) != CORE_OK || strcmp(q.path, want) != 0 ||
+                q.track_id != library_find_path(lib, want)) {
+                if (!bad) {
+                    printf("  entry %u: %s (id %u), want %s\n", (unsigned)i, q.path, (unsigned)q.track_id, want);
+                }
+                bad++;
+            }
+        }
+        CHECK_EQ_INT(bad, 0);
+        st = status_of(p);
+        CHECK_STR(st.title, "Alpha");
+        CHECK_EQ_INT(st.track_id, library_find_path(lib, paths[0]));
+        player_cmd_next(p);
+        run_n(p, 2);
+        st = status_of(p);
+        CHECK_STR(st.title, variant ? "Gamma" : "Beta");
+        CHECK_EQ_INT(st.track_id, library_find_path(lib, st.path));
+        // Saved and restored after the rescan: the same files.
+        player_cmd_pause(p);
+        player_run_once(p);
+        CHECK_EQ_INT(player_save_state(p), CORE_OK);
+        player_destroy(p);
+        p = new_player(&m, dir, lib, false);
+        CHECK_EQ_INT(player_restore_state(p, false), CORE_OK);
+        player_run_once(p);
+        CHECK_EQ_INT(player_queue_count(p), count);
+        queue_item_t q;
+        CHECK_EQ_INT(player_queue_get(p, 0, &q), CORE_OK);
+        CHECK_STR(q.path, paths[0]);
+        st = status_of(p);
+        CHECK_STR(st.title, variant ? "Gamma" : "Beta");
+        player_destroy(p);
+        mem_sink_free(&m);
+    }
+    library_close(lib);
+}
+
 TEST(scrobble_log) {
     core_set_clock(fake_clock);
     const char *dir = TMP "/scrobble";
@@ -519,4 +639,4 @@ TEST(scrobble_log) {
 
 TEST_MAIN(make_files(); RUN(save_restore_roundtrip) RUN(missing_and_recovered_state) RUN(unchanged_queue_not_rewritten)
               RUN(large_queue)
-              RUN(library_ids_roundtrip) RUN(scrobble_log))
+              RUN(library_ids_roundtrip) RUN(queue_follows_rescan) RUN(scrobble_log))

@@ -5,11 +5,14 @@
 #include "ui_priv.h"
 
 #define MENU_MAX_ITEMS 24
+#define MENU_LIVE_MS 1000u         // refresh period of pages with live values (About, Card)
+#define MENU_PROGRESS_MS 500u      // scan progress redraws at most this often
 
 typedef struct {
     const ui_menu_page_t *page;
     uint8_t map[MENU_MAX_ITEMS];
     uint8_t n;
+    uint32_t refreshed_at;
     ui_title_t title;
     ui_list_t list;
 } menu_st_t;
@@ -98,6 +101,7 @@ static void menu_unbuild(ui_screen_t *s) {
 }
 
 static void menu_refresh(menu_st_t *st) {
+    st->refreshed_at = ui_now();
     // Keep the selected item selected when rows appear or disappear.
     uint8_t sel_item = st->list.sel < st->n ? st->map[st->list.sel] : 0xFF;
     menu_remap(st);
@@ -209,9 +213,18 @@ static void menu_event(ui_screen_t *s, const core_event_t *ev) {
     case EV_BATTERY:
         menu_refresh(st);
         break;
+    case EV_SCAN_PROGRESS:
+        // "Library: 1200 of 5000" on the Card page, "Loading" on the home screen.
+        if (ui_now() - st->refreshed_at >= MENU_PROGRESS_MS) menu_refresh(st);
+        break;
     default:
         break;
     }
+}
+
+static void menu_tick(ui_screen_t *s, uint32_t now) {
+    menu_st_t *st = s->st;
+    if (st->page->live && now - st->refreshed_at >= MENU_LIVE_MS) menu_refresh(st);
 }
 
 const ui_screen_ops_t scr_menu_ops = {
@@ -222,6 +235,7 @@ const ui_screen_ops_t scr_menu_ops = {
     .unbuild = menu_unbuild,
     .input = menu_input,
     .event = menu_event,
+    .tick = menu_tick,
 };
 
 // ---------------------------------------------------------------------------
@@ -284,7 +298,7 @@ static const ui_menu_item_t home_items[] = {
     {.icon = ICON_COG, .text = TR_SETTINGS, .kind = MI_SUBMENU, .target = &ui_page_settings},
 };
 
-const ui_menu_page_t ui_page_home = {TR_APP_NAME, home_items, CORE_ARRAY_SIZE(home_items), true};
+const ui_menu_page_t ui_page_home = {TR_APP_NAME, home_items, CORE_ARRAY_SIZE(home_items), true, false};
 
 // ---------------------------------------------------------------------------
 // Music
@@ -316,4 +330,4 @@ static const ui_menu_item_t music_items[] = {
     {.icon = ICON_HISTORY, .text = TR_RECENT, .kind = MI_OPEN, .action = open_recent},
 };
 
-const ui_menu_page_t ui_page_music = {TR_MUSIC, music_items, CORE_ARRAY_SIZE(music_items), true};
+const ui_menu_page_t ui_page_music = {TR_MUSIC, music_items, CORE_ARRAY_SIZE(music_items), true, false};

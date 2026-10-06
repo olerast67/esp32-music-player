@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Firmware for every board with ESP-IDF v6.1. Each board produces a merged image for
 # address 0x0 (web flasher, esptool), the app image for OTA and card updates, the ELF
-# for crash dumps and the web flasher manifest. release.yml calls this workflow on tags.
+# for crash dumps and the web flasher manifest; the Lite job also writes the third-party
+# license file. release.yml calls this workflow on tags.
+#
+# Version (-DPLAYER_VERSION, see firmware/CMakeLists.txt): a release gets its tag without
+# the leading "v" (v0.2.0 -> 0.2.0, image "0.2.0+lite"); every other build gets
+# "<last v* tag or 0.1.0>-dev+<short sha>" (image "0.2.0-dev+abc1234.lite"). The image
+# version must fit esp_app_desc_t.version (31 characters) together with ".<board>".
 name: Firmware
 
 on:
@@ -12,7 +18,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: "Version written into the manifests, e.g. v0.1.0 (default: from the git ref)"
+        description: "Firmware and manifest version, e.g. v0.1.0 (default: from the git ref)"
         type: string
         required: false
         default: ""
@@ -52,24 +58,49 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          BOARD: ${{ matrix.board }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -n "${INPUT_VERSION:-}" ]; then
             v="${INPUT_VERSION#v}"
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             v="${GITHUB_REF_NAME#v}"
           else
-            v="0.0.0-dev+${GITHUB_SHA::7}"
+            base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+            base="${base#v}"
+            base="${base%%+*}"             # build metadata of the tag is replaced by the sha
+            v="${base:-0.1.0}-dev+${SHA::7}"
+            if [ $(( ${#v} + 1 + ${#BOARD} )) -gt 31 ]; then
+              base="${base%%-*}"           # a long pre-release tag: keep major.minor.patch
+              v="${base:-0.1.0}-dev+${SHA::7}"
+            fi
+          fi
+          if ! [[ "$v" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "::error::version '$v' must start with a digit and contain only letters, digits, '.', '+' and '-'"
+            exit 1
+          fi
+          case "$v" in
+            *+*) image="$v.$BOARD" ;;
+            *) image="$v+$BOARD" ;;
+          esac
+          if [ "${#image}" -gt 31 ]; then
+            echo "::error::image version '$image' is longer than the 31 characters of esp_app_desc_t.version"
+            exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Version: $v"
+          echo "Version: $v, image version: $image"
+          echo "- ${BOARD}: version \`$image\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build
         shell: bash
         working-directory: firmware
+        env:
+          PLAYER_VERSION: ${{ steps.version.outputs.version }}
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           idf.py -B "build-${{ matrix.board }}" -DSDKCONFIG="build-${{ matrix.board }}/sdkconfig" \
-            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.${{ matrix.board }}" build
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.${{ matrix.board }}" \
+            "-DPLAYER_VERSION=$PLAYER_VERSION" build
 
       - name: Check app size
         shell: bash
@@ -86,14 +117,30 @@ jobs:
             exit 1
           fi
 
+      # make_release.py reads the version from the app image and stops when it differs from
+      # the one computed above, so a build without -DPLAYER_VERSION never reaches a release.
       - name: Package
         shell: bash
+        env:
+          PLAYER_VERSION: ${{ steps.version.outputs.version }}
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           python tools/release/make_release.py package --board "${{ matrix.board }}" \
-            --build-dir "firmware/build-${{ matrix.board }}" --version "${{ steps.version.outputs.version }}" \
+            --build-dir "firmware/build-${{ matrix.board }}" --version "$PLAYER_VERSION" \
             --out dist --elf --merger esptool
           ls -l dist
+
+      # NOTICE, the license texts and the notices of the ESP-IDF parts that are too long for
+      # NOTICE (picolibc), in one file for the release and the web flasher. Both boards link
+      # the same components, so one job writes it.
+      - name: Third-party licenses
+        if: matrix.board == 'lite'
+        shell: bash
+        env:
+          PLAYER_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          python tools/release/make_release.py licenses --idf-path "$IDF_PATH" --version "$PLAYER_VERSION" --out dist
 
       - uses: actions/upload-artifact@v7
         with:

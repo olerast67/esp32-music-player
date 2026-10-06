@@ -465,6 +465,10 @@ void app_power_off(bool low_battery) {
     if (G.shutting_down) return;
     ui_task_park(true);  // the UI loop stops here: a card teardown must not wait for it
     shutdown_common();
+    // Deep sleep must stay well below 1 mA: card unmounted and unpowered, DAC in reset (Pro;
+    // the expander keeps its outputs while the ESP32 sleeps).
+    storage_power_down(2000);
+    board_io_prepare_sleep();
     power_off(G.board);
 }
 
@@ -523,8 +527,10 @@ static void telemetry(uint32_t now) {
 }
 
 static void headphones_poll(uint32_t now) {
-    // Boards whose DAC detects the headphones itself (CS4313x on Pro).
-    if (G.board->headphone_detect >= 0 || !time_reached(now, G.next_hp_ms)) return;
+    // Boards whose DAC detects the headphones itself (CS4313x on Pro). Lite has no detect at
+    // all (GPIO39 is the expander INT, the PCM5102A has none).
+    if (G.board->headphone_detect >= 0 || G.board->audio.dac == BOARD_DAC_PCM5102A) return;
+    if (!time_reached(now, G.next_hp_ms)) return;
     G.next_hp_ms = now + HP_POLL_MS;
     int hp = mode_dac_headphones();
     if (hp < 0) return;
@@ -577,11 +583,7 @@ void platform_app_start(void) {
     G.hp_last = -1;
     const esp_app_desc_t *desc = esp_app_get_description();
     ESP_LOGI(TAG, "%s %s on %s", desc->project_name, desc->version, G.board->name);
-    if (!app_version_tag_matches(desc->version, G.board->fw_tag)) {
-        ESP_LOGE(TAG, "version %s has no board tag \"+%s\": updates for this board will be refused", desc->version,
-                 G.board->fw_tag);
-    }
-    update_boot_init();
+    update_boot_init();  // checks the board tag; an update with the wrong one is rolled back
 
     settings_defaults(&G.set);
     G.applied = G.set;

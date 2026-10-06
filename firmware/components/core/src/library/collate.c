@@ -451,6 +451,12 @@ uint32_t collate_index_letter(const char *s, const collate_opts_t *opts) {
         char_class_t cls;
         uint32_t f = fold_classify(cp, &cls);
         if (cls == CL_IGNORE || cls == CL_SYMBOL) continue;
+        // Decomposed "й" (и + combining breve) sorts as "й" in ckey_next(): same letter here,
+        // so jump letters and the sort order agree.
+        if (cls == CL_CYRILLIC && f == 0x0438) {
+            const uint8_t *q = p;
+            if (next_cp(&q) == 0x0306) f = 0x0439;
+        }
         return letter_of(f, cls);
     }
     return '#';

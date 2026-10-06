@@ -38,6 +38,18 @@ struct library {
 static struct library s_lib;
 static bool s_lib_open;
 
+// Entity ids as the UI sees them: rotated by s_shift (fake_library_renumber), the way a
+// rescan renumbers them in the real index. Views and the catalogue use internal indices.
+static uint32_t s_shift;
+
+static uint32_t ext_id(uint32_t internal, uint32_t count) { return count ? (internal + s_shift) % count : internal; }
+static uint32_t int_id(lib_id_t ext, uint32_t count) {
+    return (count && ext < count) ? (ext + count - s_shift % count) % count : UINT32_MAX;
+}
+static uint32_t artist_int(lib_id_t ext) { return int_id(ext, fake_artist_count()); }
+static uint32_t album_int(lib_id_t ext) { return int_id(ext, fake_album_count()); }
+static uint32_t genre_int(lib_id_t ext) { return int_id(ext, fake_genre_count()); }
+
 static int cmp_artist(const void *a, const void *b) {
     return fake_collate(fake_artist(*(const uint32_t *)a)->name, fake_artist(*(const uint32_t *)b)->name);
 }
@@ -101,16 +113,16 @@ static uint32_t build_view(lib_view_t view, lib_id_t parent, uint32_t *out) {
         break;
     case LIB_VIEW_ARTIST_ALBUMS:
         for (uint32_t i = 0; i < fake_album_count() && n < VIEW_MAX; i++)
-            if (fake_album(i)->artist_id == parent) out[n++] = i;
+            if (fake_album(i)->artist_id == artist_int(parent)) out[n++] = i;
         qsort(out, n, sizeof *out, cmp_album_year);
         break;
     case LIB_VIEW_GENRE_ALBUMS:
         for (uint32_t i = 0; i < fake_album_count() && n < VIEW_MAX; i++)
-            if (fake_album(i)->genre_id == parent && !fake_album(i)->book) out[n++] = i;
+            if (fake_album(i)->genre_id == genre_int(parent) && !fake_album(i)->book) out[n++] = i;
         qsort(out, n, sizeof *out, cmp_album_title);
         break;
     case LIB_VIEW_ALBUM_TRACKS: {
-        const fake_album_t *a = fake_album(parent);
+        const fake_album_t *a = fake_album(album_int(parent));
         if (!a) break;
         for (uint32_t i = 0; i < a->track_count && n < VIEW_MAX; i++) out[n++] = a->first_track + i;
         break;
@@ -118,7 +130,7 @@ static uint32_t build_view(lib_view_t view, lib_id_t parent, uint32_t *out) {
     case LIB_VIEW_ARTIST_TRACKS: {
         uint32_t albums[256], na = 0;
         for (uint32_t i = 0; i < fake_album_count() && na < 256; i++)
-            if (fake_album(i)->artist_id == parent) albums[na++] = i;
+            if (fake_album(i)->artist_id == artist_int(parent)) albums[na++] = i;
         qsort(albums, na, sizeof *albums, cmp_album_year);
         for (uint32_t k = 0; k < na; k++) {
             const fake_album_t *a = fake_album(albums[k]);
@@ -179,6 +191,11 @@ library_t *library_open(const library_config_t *cfg) {
 
 void library_close(library_t *lib) { (void)lib; }
 
+void fake_library_renumber(uint32_t shift) {
+    s_shift = shift;
+    for (int i = 0; i < VIEW_CACHE; i++) s_lib.cache[i].valid = false;
+}
+
 int library_scan(library_t *lib, bool full_rebuild, lib_scan_cb_t cb, void *user) {
     (void)full_rebuild;
     if (!lib) return CORE_EINVAL;
@@ -230,7 +247,7 @@ int library_view_item(library_t *lib, lib_view_t view, lib_id_t parent, uint32_t
     switch (view) {
     case LIB_VIEW_ARTISTS: {
         const fake_named_t *a = fake_artist(id);
-        out->id = id;
+        out->id = ext_id(id, fake_artist_count());
         core_strlcpy(out->title, a->name, sizeof out->title);
         out->count = a->album_count;
         out->sort_letter = fake_index_letter(a->name);
@@ -238,7 +255,7 @@ int library_view_item(library_t *lib, lib_view_t view, lib_id_t parent, uint32_t
     }
     case LIB_VIEW_GENRES: {
         const fake_named_t *g = fake_genre(id);
-        out->id = id;
+        out->id = ext_id(id, fake_genre_count());
         core_strlcpy(out->title, g->name, sizeof out->title);
         out->count = g->album_count;
         out->sort_letter = fake_index_letter(g->name);
@@ -255,7 +272,7 @@ int library_view_item(library_t *lib, lib_view_t view, lib_id_t parent, uint32_t
             out->year = a->year;
             out->sort_letter = fake_index_letter(t->title);
         } else {
-            fill_album(fake_album(id), id, out);
+            fill_album(fake_album(id), ext_id(id, fake_album_count()), out);
         }
         break;
     }
@@ -318,9 +335,9 @@ int library_get_track(library_t *lib, lib_id_t track_id, lib_track_t *out) {
     g->cover_size = a->has_cover ? 65536u : 0u;
     g->cover_mime = a->has_cover ? 1 : 0;
     g->is_audiobook_hint = a->book;
-    out->album_id = t->album;
-    out->artist_id = a->artist_id;
-    out->genre_id = a->genre_id;
+    out->album_id = ext_id(t->album, fake_album_count());
+    out->artist_id = ext_id(a->artist_id, fake_artist_count());
+    out->genre_id = ext_id(a->genre_id, fake_genre_count());
     out->file_size = (uint32_t)((uint64_t)t->duration_ms * a->kbps / 8u);
     out->mtime = t->mtime;
     return CORE_OK;

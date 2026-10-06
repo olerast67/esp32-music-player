@@ -31,7 +31,8 @@ Prices come from section 13.2 of the research: AliExpress prices on 2026-09-30 f
 | SS12D00 or similar slide switches | 2 | Power and HOLD | not estimated |
 | MAX17048 module | 1 | Fuel gauge with SDA, SCL and CELL+ pins | 1.93 |
 | TP4056 USB-C charger module | 1 | Preferably with DW01A protection and OUT+ / OUT− pads | 0.15-0.32 |
-| Q1, D1, R1 | 1 each | P-MOSFET SOT-23 (AO3401, CJ2301), 1 A Schottky diode (B5819W, SS14), 100 kΩ resistor | 0.5-1 for the packs, estimate |
+| Q1, D1, R1 | 1 each | P-MOSFET SOT-23 (AO3401, CJ2301), 1 A Schottky diode in a through-hole DO-41 package (1N5819), 100 kΩ resistor | 0.5-1 for the packs, estimate |
+| 10 kΩ resistor | 1-3 | One pulls the expander INT up to 3.3 V; two more for MISO and CS if the card module has none | not estimated |
 | 3.3 V regulator (U1) | 1 | 3.3 V buck-boost module, or an LDO with at most 0.25 V dropout at 500 mA | not estimated |
 | PJ-307 3.5 mm jack | 1 | Pack of 5-10 | 0.55 |
 | LiPo 1S 2500-3000 mAh | 1 | 7-9 mm thick, own protection board, JST PH connector | 10-13, estimate |
@@ -63,7 +64,6 @@ The research lists the LOLIN D32 Pro (card slot and charger on board) as a cheap
 | DAC system clock | GND | GY-PCM5102: SCK | PCM5102A derives its clock from BCK with its PLL |
 | Encoder A | IO34 | KY-040: CLK | Input-only pin, the pull-up is on the module |
 | Encoder B | IO35 | KY-040: DT | Same |
-| Encoder push | IO12 | KY-040: SW | Internal pull-up, wakes the player from sleep; must be low at boot, see below |
 | I2C data | IO21 | PCF8574: SDA, MAX17048: SDA | 400 kHz |
 | I2C clock | IO22 | PCF8574: SCL, MAX17048: SCL | |
 | Back | P0 | PCF8574, button to GND | Expander address 0x20 |
@@ -73,12 +73,15 @@ The research lists the LOLIN D32 Pro (card slot and charger on board) as a cheap
 | Volume + | P4 | PCF8574, button to GND | |
 | Volume − | P5 | PCF8574, button to GND | |
 | HOLD | P6 | PCF8574, slide switch to GND | Contact closed = hold on |
+| Encoder push | P7 | PCF8574, SW pin of the KY-040 | Select; the switch closes SW to GND |
+| Expander interrupt | IO39 | PCF8574: INT | The 10 kΩ pull-up to 3V3 is required. This line wakes the player from sleep |
 | BOOT button on the board | IO0 | DevKitC-VE | Works as Back |
-| Headphone detect | IO39 | jack detect contact to GND | The 10 kΩ pull-up to 3V3 is required, also without a detect contact |
 | Battery voltage | IO36 | 100 kΩ / 100 kΩ divider from BAT+ | Only without a MAX17048 |
 | Fuel gauge | | MAX17048: CELL+ | To BAT+, after the battery protection board |
 
-On a WROVER board IO16 and IO17 belong to the PSRAM, and D0-D3, CMD and CLK to the flash. TX and RX stay free for flashing and the log over USB. The 5V pin stays unconnected.
+IO12 stays unconnected. At boot this pin selects the flash voltage: a high level selects 1.8 V, and a WROVER-E with 3.3 V flash then does not boot. On a WROVER board IO16 and IO17 belong to the PSRAM, and D0-D3, CMD and CLK to the flash. TX and RX stay free for flashing and the log over USB. The 5V pin stays unconnected.
+
+Lite has no headphone detect: IO39 carries the expander interrupt. The detect contact of the jack stays free, and pulling the plug does not pause playback.
 
 ## Modules
 
@@ -119,21 +122,23 @@ The card has its own SPI2 bus. IO12 cannot be used for it because that pin selec
 
 The "+" pin of the module goes to 3.3 V. IO34 and IO35 are input-only, have no internal pull-ups and do not tolerate 5 V; the pull-ups to "+" are on the module.
 
-IO12 selects the flash voltage at boot. A high level at power-up makes the ESP32 choose 1.8 V, and a WROVER-E with 3.3 V flash then fails to boot. Some KY-040 modules pull SW up to "+" with resistor R1. Remove that resistor; the firmware enables the internal pull-up on IO12 after boot. If the board does not boot and the log shows flash read errors, check this first.
+The encoder switch SW goes to pin P7 of the PCF8574, like the other buttons. Some KY-040 modules pull SW up to "+" with resistor R1. The PCF8574 inputs are pulled up inside the chip anyway, so R1 does no harm and can stay. Do not wire the switch to IO12: that pin selects the flash voltage at boot, and a pull-up on it keeps the board from booting.
 
-The firmware counts 4 steps per detent, which matches an EC11 with 20 detents and 20 pulses per turn. If one click moves two rows, your encoder has 30 detents and 15 pulses: set `steps_per_detent` to 2 in `board_lite.c`. The rotation direction is set in "Settings → Controls → Wheel direction".
+The firmware counts 4 counts per detent: it counts both edges of both channels, so an EC11 with 20 detents and 20 pulses per turn gives 80 counts for 20 detents. If the list moves one row only every second click, your encoder has 30 detents and 15 pulses per turn, which is 2 counts per detent: set `steps_per_detent = 2` in `board_lite.c`. The rotation direction is set in "Settings → Controls → Wheel direction".
 
 ### Buttons and PCF8574
 
-Address 0x20 needs the A0, A1 and A2 jumpers on the ground side. A PCF8574A starts at 0x38 and does not work with this firmware. Each button goes between its pin P0-P6 and ground. HOLD is a slide switch: the middle contact to P6, one outer contact to ground. INT stays free; the firmware polls the expander.
+Address 0x20 needs the A0, A1 and A2 jumpers on the ground side. A PCF8574A starts at 0x38 and does not work with this firmware. Each button goes between its pin P0-P5 and ground, and the encoder switch goes to P7. HOLD is a slide switch: the middle contact to P6, one outer contact to ground.
+
+INT goes to IO39, with a 10 kΩ resistor from IO39 to 3.3 V: IO39 has no internal pull-up, and the PCF8574 INT output is open drain. The expander pulls INT low whenever one of its inputs changes. The firmware reads the buttons on that signal, and in deep sleep the same signal wakes the player: any button on the expander, the encoder push included, switches a powered-off player on. Without the INT wire the buttons respond with up to 0.1 s of delay, and only the EN button on the board starts a powered-off player. If INT is shorted to ground, the firmware logs it and polls the buttons every 10 ms.
 
 ### MAX17048 fuel gauge
 
 SDA and SCL share the I2C bus with the PCF8574. CELL+ goes to the battery plus after its protection board, that is B+ or OUT+ of the charger module. VIN (supply of the I2C pull-ups) takes 3.3 V. ALRT stays free. Without a MAX17048 the firmware falls back to a 100 kΩ / 100 kΩ divider from BAT+ to ground with the midpoint on IO36; the divider drains about 20 µA from the battery and its readings depend on the load.
 
-### Jack and headphone detect
+### Jack
 
-If the jack has a detect contact that closes to ground with a plug inserted, connect it to IO39 and add a 10 kΩ resistor from IO39 to 3.3 V. If your jack works the other way round, change `headphone_detect_active_low` in `board_lite.c`. Keep the 10 kΩ resistor even without a detect contact: IO39 has no internal pull-up, and the firmware reads an unconnected input as random plug events.
+Only three wires from the amplifier go to the jack: T, R and S. The detect contact of the PJ-307 stays free; Lite has no headphone detect.
 
 ## Power
 
@@ -168,20 +173,21 @@ Flashing over USB requires SW1 off. The DevKitC-VE accepts one power source at a
 
 1. Before connecting the DevKitC-VE, switch SW1 on and measure the U1 output: 3.2-3.4 V.
 2. Switch SW1 off and check with a multimeter that 3V3 and GND are not shorted.
-3. Check that the encoder switch does not pull IO12 up: with the knob released there must be no resistor between IO12 and 3V3.
+3. Check that nothing is connected to IO12 and that a 10 kΩ resistor sits between IO39 and 3V3.
 4. Insert a card formatted as FAT32.
 5. With SW1 off, connect the board over USB and flash the firmware from the browser as described in the [flashing guide](../../docs/guide/flashing.md).
 6. Open a serial monitor at 115200 baud. After the reset the log shows the board name `lite-devkitc`.
 7. The screen shows the splash screen. A white screen, wrong colours or a mirrored picture are covered in [troubleshooting](../../docs/guide/troubleshooting.md).
-8. Press every button, toggle HOLD, turn the encoder both ways.
-9. Connect headphones without wearing them, start a track at minimum volume and raise it step by step.
-10. Unplug USB and switch SW1 on. "Settings → About → Battery" shows the charge in percent and the battery voltage.
+8. Press every button, the encoder push included, toggle HOLD, turn the encoder both ways.
+9. Power the player off from the power menu (long press on PLAY) and switch it on with any button on the expander. If it does not start, check the INT wire and the resistor on IO39.
+10. Connect headphones without wearing them, start a track at minimum volume and raise it step by step.
+11. Unplug USB and switch SW1 on. "Settings → About → Battery" shows the charge in percent and the battery voltage.
 
 ## Sound quality
 
 The PCM5102A with the TPA6132A2 has about 5.5 µV(A) of noise. On sensitive in-ear monitors around 120 dB SPL/V this is about 15 dB SPL, an audible hiss in quiet passages (calculation from [section 5.6 of the research](../../docs/RESEARCH.md#56-какие-наушники-потянет)). The amplifier delivers 25 mW into 16 Ω, enough for headphones of medium sensitivity at 16-32 Ω.
 
-For in-ear monitors the project is developing the IEM audio board with a CS43131: 0.55 µV of noise in the datasheet, a board target of 2 µV or less. It also connects to Lite through the audio board connector (battery voltage, 3.3 V, I2S with MCLK, I2C, RESET, INT). The board is in development; see [hardware/pro](../pro/README.md).
+For in-ear monitors the project is developing the IEM audio board with a CS43131 for Pro: 0.55 µV of noise in the datasheet, a board target of 2 µV or less. It does not connect to Lite. The CS43131 needs a master clock (MCLK), and the classic ESP32 outputs it only on GPIO0, GPIO1 or GPIO3. On Lite these pins carry the BOOT button and the UART for flashing and the log, and the Lite firmware drives only the PCM5102A. The IEM board would need a separate Lite variant: MCLK on GPIO0, where the BOOT button now works as Back, two free pins for the RESET and INT of the audio board, and its own pin map file. The board is in development; see [hardware/pro](../pro/README.md).
 
 The research estimates Lite at 15+ hours wired and 12+ hours over Bluetooth from a 2500 mAh battery (FLAC 16/44, screen off, Bluetooth SBC at 328 kbit/s). This is an estimate before measurement; a full discharge test will replace it.
 

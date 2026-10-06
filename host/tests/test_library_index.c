@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Library index: scan of a generated tree (~190 tagged files), views, sort order,
-// letter jumps, incremental rescan, cancel, crash safety, positions, lock discipline.
+// letter jumps, incremental rescan, id translation, cancel (also while counting and while
+// sorting), pacing, retry of unreadable files, crash safety, positions, lock discipline.
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -25,7 +26,7 @@ static void set_mtime(const char *p, time_t t) {
 
 #include "core/collate.h"
 #include "core/library.h"
-#include "library/lib_priv.h"
+#include "library/lib_db.h"
 #include "test.h"
 
 #define BASE "tmp_library/idx"
@@ -78,6 +79,44 @@ static bool copy_file(const char *from, const char *to) {
     fclose(f);
     fclose(t);
     return true;
+}
+
+static const char *const k_db_names[] = {"tracks.bin", "strings.bin", "files.bin",   "entities.bin",
+                                         "tracks.idx", "recent.idx",  "albums.idx",  "albtrk.idx",
+                                         "galbums.idx", "books.idx",  "info.bin"};
+
+// Index files carry their generation: "tracks.bin" is "<db>/tracks-0a1b2c3d.bin". Writes the
+// path of the first match to out (may be NULL) and returns the number of matches.
+static int db_file(const char *db, const char *name, char *out, size_t cap) {
+    const char *dot = strchr(name, '.');
+    const size_t bl = (size_t)(dot - name);
+    int n = 0;
+    lfs_dir_t *d = lfs_opendir(db);
+    lfs_dirent_t e;
+    while (d && lfs_readdir(d, &e)) {
+        if (strlen(e.name) == bl + 9 + strlen(dot) && strncmp(e.name, name, bl) == 0 && e.name[bl] == '-' &&
+            strcmp(e.name + bl + 9, dot) == 0) {
+            if (n++ == 0 && out) snprintf(out, cap, "%s/%s", db, e.name);
+        }
+    }
+    lfs_closedir(d);
+    return n;
+}
+
+// Path of the only file of a kind ("" when there is none or several).
+static const char *db_path(const char *name) {
+    static char out[4][CORE_PATH_MAX];
+    static int slot;
+    char *o = out[slot++ % 4];
+    if (db_file(DB, name, o, CORE_PATH_MAX) != 1) o[0] = 0;
+    return o;
+}
+
+// Index files in db (all kinds, all generations).
+static int db_count(const char *db) {
+    int n = 0;
+    for (size_t i = 0; i < sizeof k_db_names / sizeof *k_db_names; i++) n += db_file(db, k_db_names[i], NULL, 0);
+    return n;
 }
 
 static void flip_byte(const char *path, long off) {
@@ -296,16 +335,38 @@ static int g_throttle;
 static lib_scan_progress_t g_last;
 static uint32_t g_view_during_scan = 0xFFFFFFFF;
 static int g_cancel_after;
+// Pacing of the finishing phase: throttle calls after the last file, and cancels there.
+static bool g_walk_done;
+static int g_throttle_after_walk, g_polls_counting, g_cancel_counting, g_cancel_finishing;
+static bool g_files_in_ram = true;
 
 static void throttle(void *user) {
     (void)user;
     g_throttle++;
+    if (g_walk_done) g_throttle_after_walk++;
 }
 
 static bool on_progress(const lib_scan_progress_t *p, void *user) {
     library_t *lib = user;
-    g_last = *p;
     CHECK(p->current_path != NULL);
+    if (!p->current_path) return true;
+    if (p->files_total == 0) {
+        // Pass 1 (counting): polled once per folder, nothing to report yet.
+        CHECK_EQ_INT(p->files_seen, 0);
+        g_polls_counting++;
+        return !(g_cancel_counting && g_polls_counting >= g_cancel_counting);
+    }
+    if (p->current_path[0] && p->files_seen == p->files_total) g_walk_done = true;
+    if (!p->current_path[0] && g_walk_done && g_cancel_finishing) return false;
+    if (p->current_path[0] && lib) {
+        // Every file is looked up in RAM, without a files.bin handle (FAT has few).
+        core_mutex_lock(lib->mutex);
+        if (lib->snap.loaded && lib->snap.info.tracks && (!lib->snap.files_mem || lib->snap.f[DBF_FILES])) {
+            g_files_in_ram = false;
+        }
+        core_mutex_unlock(lib->mutex);
+    }
+    g_last = *p;
     if (p->files_seen == 3 && lib) {
         // Queries keep working on the old snapshot while the scan runs.
         g_view_during_scan = library_view_count(lib, LIB_VIEW_TRACKS, LIB_ID_NONE);
@@ -408,8 +469,13 @@ TEST(first_scan) {
     CHECK_EQ_INT(g_last.tracks_updated, 0);
     CHECK_EQ_INT(g_last.tracks_removed, 0);
     CHECK_EQ_INT(library_track_count(g_lib), g_files);
-    CHECK(lfs_exists(DB "/tracks.bin") && lfs_exists(DB "/info.bin") && lfs_exists(DB "/albtrk.idx"));
-    CHECK(!lfs_exists(DB "/tmp/info.bin"));
+    // One generation: every kind once, named after the snapshot.
+    CHECK_EQ_INT(db_count(DB), 11);
+    CHECK(db_path("tracks.bin")[0] && db_path("info.bin")[0] && db_path("albtrk.idx")[0]);
+    char name[64];
+    snprintf(name, sizeof name, DB "/info-%08lx.bin", (unsigned long)library_generation(g_lib));
+    CHECK_STR(db_path("info.bin"), name);
+    CHECK(library_generation(g_lib) != 0);
 }
 
 TEST(views) {
@@ -639,9 +705,25 @@ TEST(articles_option) {
     library_close(lib);
 }
 
+// Path of every track id of the current snapshot.
+static char (*all_paths(library_t *lib, uint32_t *n))[CORE_PATH_MAX] {
+    *n = library_track_count(lib);
+    char (*p)[CORE_PATH_MAX] = calloc(*n + 1, CORE_PATH_MAX);
+    lib_track_t *t = malloc(sizeof *t);
+    for (uint32_t i = 0; p && t && i < *n; i++) {
+        if (library_get_track(lib, i, t) == CORE_OK) core_strlcpy(p[i], t->path, CORE_PATH_MAX);
+    }
+    free(t);
+    return p;
+}
+
 TEST(incremental_rescan) {
     library_t *lib = g_lib;
     if (!lib) return;
+    const uint32_t gen0 = library_generation(lib);
+    uint32_t n0 = 0;
+    char (*paths0)[CORE_PATH_MAX] = all_paths(lib, &n0);
+    g_files_in_ram = true;
     // Modify one file (longer tag), delete one, add one.
     song_t s = {"Time (Remastered 2011)", "Pink Floyd", "The Dark Side of the Moon", NULL, "Rock", 1973, 4, 0};
     make_mp3(ROOT "/pf/dsotm/b.mp3", &s);
@@ -662,6 +744,38 @@ TEST(incremental_rescan) {
     CHECK(find_row(lib, LIB_VIEW_ARTISTS, LIB_ID_NONE, "Newcomer") != UINT32_MAX);
     CHECK_EQ_INT(library_find_path(lib, ROOT "/lat/00/t1.mp3"), LIB_ID_NONE);
     CHECK(library_find_path(lib, ROOT "/new/debut/01.mp3") != LIB_ID_NONE);
+    CHECK(g_files_in_ram);
+    CHECK_EQ_INT(db_count(DB), 11);  // the old generation is gone
+
+    // Ids of the previous snapshot follow their files (the queue keeps ids across scans):
+    // "lat/00/t1" is gone, "new/..." sorts before "pf/..." so later ids moved.
+    const uint32_t gen1 = library_generation(lib);
+    CHECK(gen1 != gen0);
+    lib_id_t *ids = malloc((n0 + 1) * sizeof *ids);
+    for (uint32_t i = 0; i < n0; i++) ids[i] = i;
+    uint32_t g = gen0;
+    CHECK(library_translate_ids(lib, &g, ids, n0));
+    CHECK_EQ_INT(g, gen1);
+    int moved = 0, lost = 0, wrong = 0;
+    lib_track_t *tr = malloc(sizeof *tr);
+    for (uint32_t i = 0; i < n0; i++) {
+        if (ids[i] == LIB_ID_NONE) {
+            lost++;
+            CHECK_STR(paths0[i], ROOT "/lat/00/t1.mp3");
+            continue;
+        }
+        moved += ids[i] != i;
+        if (library_get_track(lib, ids[i], tr) != CORE_OK || strcmp(tr->path, paths0[i]) != 0) wrong++;
+    }
+    CHECK_EQ_INT(lost, 1);
+    CHECK_EQ_INT(wrong, 0);
+    CHECK(moved > 0);
+    g = gen1;  // current ids stay as they are
+    lib_id_t one = 5;
+    CHECK(library_translate_ids(lib, &g, &one, 1));
+    CHECK_EQ_INT(one, 5);
+    CHECK_EQ_INT(g, gen1);
+    free(paths0);
     lib_id_t abba = find_id(lib, LIB_VIEW_ARTISTS, LIB_ID_NONE, "ABBA");
     CHECK_EQ_INT(library_view_count(lib, LIB_VIEW_ARTIST_TRACKS, abba), 4);
     check_sorted(lib, LIB_VIEW_TRACKS, LIB_ID_NONE, NULL);
@@ -673,6 +787,14 @@ TEST(incremental_rescan) {
     printf("  rescan without changes: %u ms for %d files\n", (unsigned)(core_now_ms() - t0), g_files);
     CHECK_EQ_INT(g_last.tracks_added + g_last.tracks_updated + g_last.tracks_removed, 0);
     CHECK_EQ_INT(library_track_count(lib), g_files);
+    // Two snapshots later, ids of gen0 cannot be translated any more: nothing changes.
+    g = gen0;
+    one = 7;
+    CHECK(!library_translate_ids(lib, &g, &one, 1));
+    CHECK_EQ_INT(g, gen0);
+    CHECK_EQ_INT(one, 7);
+    free(ids);
+    free(tr);
 
     // Full rebuild parses everything again.
     memset(&g_last, 0, sizeof g_last);
@@ -681,15 +803,104 @@ TEST(incremental_rescan) {
     CHECK_EQ_INT(g_last.tracks_updated, g_files);
     CHECK_EQ_INT(library_track_count(lib), g_files);
 
-    // Cancel: the old snapshot stays, tmp is cleaned up.
+    // Cancel: the old snapshot stays, the files of the unfinished one are deleted.
     remove(ROOT "/new/debut/01.mp3");
+    const uint32_t gen_before = library_generation(lib);
     g_cancel_after = 10;
     CHECK_EQ_INT(library_scan(lib, false, on_progress, lib), CORE_EAGAIN);
     g_cancel_after = 0;
     CHECK_EQ_INT(library_track_count(lib), g_files);
     CHECK(library_find_path(lib, ROOT "/new/debut/01.mp3") != LIB_ID_NONE);
-    CHECK(!lfs_exists(DB "/tmp/tracks.bin"));
+    CHECK_EQ_INT(db_count(DB), 11);
+    CHECK_EQ_INT(library_generation(lib), gen_before);
+
+    // Cancel while counting (pass 1 polls once per folder): stops before any file is read.
+    g_polls_counting = 0;
+    g_cancel_counting = 3;
+    memset(&g_last, 0, sizeof g_last);
+    CHECK_EQ_INT(library_scan(lib, false, on_progress, lib), CORE_EAGAIN);
+    g_cancel_counting = 0;
+    CHECK_EQ_INT(g_polls_counting, 3);
+    CHECK_EQ_INT(g_last.files_seen, 0);
+    CHECK_EQ_INT(db_count(DB), 11);
+
+    // Pacing of the finishing phase (sorts, views): the throttle runs after the last file
+    // too (at least once per stage), and a cancel there keeps the old snapshot.
+    g_walk_done = false;
+    g_throttle_after_walk = 0;
+    CHECK_EQ_INT(library_scan(lib, true, on_progress, lib), CORE_OK);
+    CHECK(g_walk_done);
+    CHECK(g_throttle_after_walk >= 5);
+    g_walk_done = false;
+    g_cancel_finishing = 1;
+    CHECK_EQ_INT(library_scan(lib, true, on_progress, lib), CORE_EAGAIN);
+    g_cancel_finishing = 0;
+    g_walk_done = false;
+    CHECK_EQ_INT(library_track_count(lib), g_files - 1);
+    CHECK(library_find_path(lib, ROOT "/new/debut/01.mp3") == LIB_ID_NONE);
+    CHECK_EQ_INT(db_count(DB), 11);
     make_mp3(ROOT "/new/debut/01.mp3", &n);
+    CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
+    CHECK_EQ_INT(library_track_count(lib), g_files);
+}
+
+// Holds a file so it cannot be opened (another program has it locked, or no permission):
+// its tags are not readable for now, which is not the same as a file without tags.
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+static int lock_file(const char *path) {
+    int fd = -1;
+    _sopen_s(&fd, path, _O_RDONLY | _O_BINARY, _SH_DENYRW, _S_IREAD);
+    return fd;
+}
+static void unlock_file(const char *path, int fd) {
+    (void)path;
+    if (fd >= 0) _close(fd);
+}
+#else
+#include <sys/stat.h>
+static int lock_file(const char *path) { return chmod(path, 0) == 0 ? 0 : -1; }
+static void unlock_file(const char *path, int fd) {
+    if (fd >= 0) chmod(path, 0644);
+}
+#endif
+
+TEST(unreadable_file_is_retried) {
+    library_t *lib = g_lib;
+    if (!lib) return;
+    const char *path = ROOT "/pf/dsotm/c.mp3";  // "On the Run"
+    song_t s = {"On the Run (2023)", "Pink Floyd", "The Dark Side of the Moon", NULL, "Rock", 1973, 3, 0};
+    make_mp3(path, &s);  // changed: the next scan must read it
+    int fd = lock_file(path);
+    CHECK(fd >= 0);
+    FILE *probe = fopen(path, "rb");
+    const bool locked = probe == NULL;
+    if (probe) fclose(probe);  // running as root: the file stays readable, nothing to test
+    memset(&g_last, 0, sizeof g_last);
+    CHECK_EQ_INT(library_scan(lib, false, on_progress, lib), CORE_OK);
+    lib_track_t *t = malloc(sizeof *t);
+    lib_id_t id = library_find_path(lib, path);
+    CHECK(id != LIB_ID_NONE);
+    if (locked && t && library_get_track(lib, id, t) == CORE_OK) {
+        // The old record's tags, not an empty "c" record that would stick.
+        CHECK_STR(t->tags.title, "On the Run");
+        CHECK_STR(t->tags.artist, "Pink Floyd");
+    }
+    unlock_file(path, fd);
+    // Size and mtime are the same as at the failed read: the record is parsed again anyway.
+    memset(&g_last, 0, sizeof g_last);
+    CHECK_EQ_INT(library_scan(lib, false, on_progress, lib), CORE_OK);
+    CHECK_EQ_INT(g_last.tracks_updated, locked ? 1 : 0);
+    id = library_find_path(lib, path);
+    if (t && library_get_track(lib, id, t) == CORE_OK) CHECK_STR(t->tags.title, "On the Run (2023)");
+    // And then it is reused like any other file.
+    memset(&g_last, 0, sizeof g_last);
+    CHECK_EQ_INT(library_scan(lib, false, on_progress, lib), CORE_OK);
+    CHECK_EQ_INT(g_last.tracks_updated, 0);
+    free(t);
 }
 
 TEST(crash_safety) {
@@ -698,19 +909,21 @@ TEST(crash_safety) {
     const uint32_t total = (uint32_t)g_files;
 
     // 1. Damaged small file: the index loads empty and the next scan rebuilds it.
-    flip_byte(DB "/entities.bin", 200);
+    flip_byte(db_path("entities.bin"), 200);
     library_t *lib = open_lib(DB, false);
     CHECK(lib != NULL);
     CHECK_EQ_INT(library_track_count(lib), 0);
+    CHECK_EQ_INT(library_generation(lib), 0);
     CHECK_EQ_INT(library_view_count(lib, LIB_VIEW_ARTISTS, LIB_ID_NONE), 0);
     memset(&g_last, 0, sizeof g_last);
     CHECK_EQ_INT(library_scan(lib, false, on_progress, NULL), CORE_OK);
     CHECK_EQ_INT(g_last.tracks_added, total);
     CHECK_EQ_INT(library_track_count(lib), total);
+    CHECK_EQ_INT(db_count(DB), 11);  // the damaged generation was deleted
     library_close(lib);
 
     // 2. Damaged block of tracks.bin: detected when read; the next scan re-reads the files.
-    flip_byte(DB "/tracks.bin", 32 + 84 * 3 + 10);
+    flip_byte(db_path("tracks.bin"), 32 + 84 * 3 + 10);
     lib = open_lib(DB, false);
     CHECK_EQ_INT(library_track_count(lib), total);
     lib_track_t t;
@@ -725,51 +938,79 @@ TEST(crash_safety) {
     library_close(lib);
 
     // 3. Truncated strings.bin.
-    FILE *f = fopen(DB "/strings.bin", "r+b");
+    FILE *f = fopen(db_path("strings.bin"), "r+b");
     char head[64];
-    size_t hn = fread(head, 1, sizeof head, f);
-    fclose(f);
-    f = fopen(DB "/strings.bin", "wb");
-    fwrite(head, 1, hn, f);
-    fclose(f);
+    size_t hn = f ? fread(head, 1, sizeof head, f) : 0;
+    if (f) fclose(f);
+    f = fopen(db_path("strings.bin"), "wb");
+    if (f) {
+        fwrite(head, 1, hn, f);
+        fclose(f);
+    }
     lib = open_lib(DB, false);
     CHECK_EQ_INT(library_track_count(lib), 0);
     CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
     CHECK_EQ_INT(library_track_count(lib), total);
-    library_close(lib);
 
-    // 4. Power loss in the middle of the swap: tmp holds the complete new index, some
-    //    files are already moved. library_open() finishes the swap.
-    static const char *const files[] = {"tracks.bin", "strings.bin", "files.bin", "entities.bin", "tracks.idx",
-                                        "recent.idx", "albums.idx",  "albtrk.idx", "galbums.idx", "books.idx",
-                                        "info.bin"};
-    char from[CORE_PATH_MAX], to[CORE_PATH_MAX];
-    lfs_mkdirs(DB "/tmp");
-    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
-        snprintf(from, sizeof from, DB "/%s", files[i]);
-        snprintf(to, sizeof to, DB "/tmp/%s", files[i]);
-        CHECK(copy_file(from, to));
+    // 4. Power loss after a commit, before the old files were deleted: two complete
+    //    generations. The one with the higher commit sequence is the index.
+    static char saved[11][CORE_PATH_MAX], back[11][CORE_PATH_MAX];
+    const uint32_t gen_a = library_generation(lib);
+    for (int i = 0; i < 11; i++) {
+        core_strlcpy(saved[i], db_path(k_db_names[i]), CORE_PATH_MAX);
+        snprintf(back[i], CORE_PATH_MAX, BASE "/saved_%s", k_db_names[i]);
+        CHECK(copy_file(saved[i], back[i]));
     }
-    remove(DB "/tmp/tracks.bin");  // already moved into place
-    remove(DB "/files.bin");       // removed, rename pending
-    remove(DB "/info.bin");
+    remove(ROOT "/comp/6.mp3");
+    CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);  // generation b without comp/6
+    const uint32_t gen_b = library_generation(lib);
+    CHECK(gen_b != gen_a);
+    library_close(lib);
+    for (int i = 0; i < 11; i++) CHECK(copy_file(back[i], saved[i]));  // a is back next to b
+    CHECK_EQ_INT(db_count(DB), 22);
     lib = open_lib(DB, false);
-    CHECK_EQ_INT(library_track_count(lib), total);
-    CHECK(!lfs_exists(DB "/tmp/info.bin"));
-    CHECK(library_find_path(lib, ROOT "/pf/dsotm/e.mp3") != LIB_ID_NONE);
+    CHECK_EQ_INT(library_generation(lib), gen_b);
+    CHECK_EQ_INT(library_track_count(lib), total - 1);
+    CHECK_EQ_INT(db_count(DB), 11);
     library_close(lib);
 
-    // 5. Leftovers of an unfinished build (no tmp/info.bin) are dropped.
-    write_file(DB "/tmp/tracks.bin", "garbage", 7);
+    // 5. The newest commit record is damaged (cut while written): the previous complete
+    //    generation is used. Leftovers of an unfinished build and of the old fixed-name
+    //    layout are deleted.
+    for (int i = 0; i < 11; i++) CHECK(copy_file(back[i], saved[i]));
+    char info_b[CORE_PATH_MAX];
+    snprintf(info_b, sizeof info_b, DB "/info-%08lx.bin", (unsigned long)gen_b);
+    f = fopen(info_b, "r+b");
+    if (f) {
+        fseek(f, 40, SEEK_SET);
+        fputc('X', f);
+        fclose(f);
+    }
+    write_file(DB "/tracks-0badf00d.bin", "garbage", 7);
+    write_file(DB "/tracks.bin", "old layout", 10);
+    write_file(DB "/tmp/info.bin", "old layout", 10);
     lib = open_lib(DB, false);
+    CHECK_EQ_INT(library_generation(lib), gen_a);
     CHECK_EQ_INT(library_track_count(lib), total);
-    CHECK(!lfs_exists(DB "/tmp/tracks.bin"));
+    CHECK(library_find_path(lib, ROOT "/pf/dsotm/e.mp3") != LIB_ID_NONE);
+    CHECK_EQ_INT(db_count(DB), 11);
+    CHECK(!lfs_exists(DB "/tracks.bin") && !lfs_exists(DB "/tmp/info.bin") && !lfs_exists(DB "/tmp"));
+    // The library follows the card again (comp/6 is gone), then the file comes back.
+    CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
+    CHECK_EQ_INT(library_track_count(lib), total - 1);
+    song_t c6 = {"Hit 6", "Singer 6", "Hits 2000", "Various Artists", "Pop", 2000, 6, 0};
+    make_mp3(ROOT "/comp/6.mp3", &c6);
+    CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
+    CHECK_EQ_INT(library_track_count(lib), total);
     library_close(lib);
+    for (int i = 0; i < 11; i++) remove(back[i]);
 
     // 6. Files from different generations never mix.
     lib = open_lib(BASE "/db_articles", true);
     library_close(lib);
-    CHECK(copy_file(BASE "/db_articles/recent.idx", DB "/recent.idx"));
+    char other[CORE_PATH_MAX];
+    CHECK_EQ_INT(db_file(BASE "/db_articles", "recent.idx", other, sizeof other), 1);
+    CHECK(copy_file(other, db_path("recent.idx")));
     lib = open_lib(DB, false);
     CHECK_EQ_INT(library_track_count(lib), 0);
     CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_OK);
@@ -840,8 +1081,9 @@ TEST(teardown) {
     CHECK_EQ_INT(library_track_count(lib), g_files);
     CHECK_EQ_INT(library_scan(lib, false, NULL, NULL), CORE_EIO);
     CHECK_EQ_INT(library_track_count(lib), g_files);
+    CHECK_EQ_INT(db_count(DB), 11);
     library_close(lib);
 }
 
-TEST_MAIN(RUN(setup) RUN(first_scan) RUN(views) RUN(articles_option) RUN(incremental_rescan) RUN(crash_safety)
-              RUN(positions) RUN(teardown))
+TEST_MAIN(RUN(setup) RUN(first_scan) RUN(views) RUN(articles_option) RUN(incremental_rescan)
+              RUN(unreadable_file_is_retried) RUN(crash_safety) RUN(positions) RUN(teardown))

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // UI scenarios in the headless simulator with the fake platform: every screen opens,
 // navigation plays the right music, settings reach the model, the screen timeout
-// and Hold work, system screens come and go, memory returns after closing screens,
-// and random input never breaks the screen stack.
+// and Hold work, system screens come and go, library screens survive a rescan, memory
+// returns after closing screens, and random input never breaks the screen stack.
 #include <stdlib.h>
 
 #include "fake.h"
@@ -38,6 +38,28 @@ static size_t lvgl_used(void) {
 static void home(void) {
     ui_debug_open("home");
     sim_step(20);
+}
+
+// Visible labels under o (hidden subtrees skipped) whose text starts with prefix.
+static int count_labels(lv_obj_t *o, const char *prefix, const char **first) {
+    if (!o || lv_obj_is_hidden(o)) return 0;
+    int n = 0;
+    if (lv_obj_check_type(o, &lv_label_class)) {
+        const char *t = lv_label_get_text(o);
+        if (t && strncmp(t, prefix, strlen(prefix)) == 0) {
+            if (first && !*first) *first = t;
+            n++;
+        }
+    }
+    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) n += count_labels(lv_obj_get_child(o, (int32_t)i), prefix, first);
+    return n;
+}
+
+static const char *find_label(const char *prefix) {
+    const char *t = NULL;
+    ui_screen_t *top = ui_top();
+    if (top) count_labels(top->root, prefix, &t);
+    return t;
 }
 
 TEST(every_screen_opens) {
@@ -93,10 +115,16 @@ TEST(now_playing_controls) {
     ui_debug_open("now_playing");
     sim_step(50);
     float v0 = status().volume_db;
-    rotate(2);  // wheel = volume by default
-    CHECK_NEAR(status().volume_db, v0 + 2.0f, 0.01f);
-    key(UI_IN_VOL_DOWN);
+    rotate(1);  // wheel = volume by default, 1 dB per detent
     CHECK_NEAR(status().volume_db, v0 + 1.0f, 0.01f);
+    // A quick flick arrives with accelerated steps (x8 per detent and more): the volume
+    // still moves by one step per event, never by tens of dB.
+    rotate(40);
+    CHECK_NEAR(status().volume_db, v0 + 2.0f, 0.01f);
+    rotate(-64);
+    CHECK_NEAR(status().volume_db, v0 + 1.0f, 0.01f);
+    key(UI_IN_VOL_DOWN);
+    CHECK_NEAR(status().volume_db, v0, 0.01f);
     // Centre press switches the wheel to seeking for this visit.
     uint32_t pos = status().position_ms;
     key(UI_IN_SELECT);
@@ -172,6 +200,93 @@ TEST(audiobook_continue) {
     library_t *lib = fake_model()->library();
     CHECK_NEAR(library_load_position(lib, st.path), st.position_ms, 300);
     key(UI_IN_PLAY);
+}
+
+TEST(audiobook_bookmark_survives_other_music) {
+    library_t *lib = fake_model()->library();
+    home();
+    ui_debug_open("audiobooks");
+    rotate(1);
+    key(UI_IN_SELECT);
+    key(UI_IN_SELECT);  // "Continue"
+    CHECK_STR(sim_top_screen(), "now_playing");
+    char chapter[CORE_PATH_MAX];
+    core_strlcpy(chapter, status().path, sizeof chapter);
+    sim_step(2000);
+    if (status().state == PLAYER_PLAYING) key(UI_IN_PLAY);  // pause: the position is saved
+    uint32_t saved = library_load_position(lib, chapter);
+    CHECK(saved > 700000);
+    // Music from the library replaces the queue: the bookmark in the book stays.
+    ui_debug_open("albums");
+    key(UI_IN_SELECT);  // first album
+    key(UI_IN_SELECT);  // "Play all"
+    CHECK_STR(sim_top_screen(), "now_playing");
+    CHECK(strcmp(status().path, chapter) != 0);
+    CHECK_NEAR(library_load_position(lib, chapter), saved, 300);
+    // The book again: "Continue" still finds the chapter.
+    ui_debug_open("audiobooks");
+    rotate(1);
+    key(UI_IN_SELECT);
+    key(UI_IN_SELECT);
+    player_status_t st = status();
+    CHECK_STR(st.path, chapter);
+    CHECK(st.position_ms + 3000 >= saved);
+    // Skipping to the next chapter inside the book clears the skipped one.
+    key(UI_IN_NEXT);
+    CHECK(strcmp(status().path, chapter) != 0);
+    CHECK_EQ_INT(library_load_position(lib, chapter), 0);
+    CHECK(library_load_position(lib, status().path) > 0);
+}
+
+TEST(library_screens_follow_a_rescan) {
+    home();
+    library_t *lib = fake_model()->library();
+    lib_id_t artist = LIB_ID_NONE;
+    uint32_t na = library_view_count(lib, LIB_VIEW_ARTISTS, LIB_ID_NONE);
+    for (uint32_t i = 0; i < na && artist == LIB_ID_NONE; i++) {
+        lib_item_t it;
+        if (library_view_item(lib, LIB_VIEW_ARTISTS, LIB_ID_NONE, i, &it) == CORE_OK && strcmp(it.title, "Pink Floyd") == 0)
+            artist = it.id;
+    }
+    CHECK(artist != LIB_ID_NONE);
+    ui_debug_open("artists");
+    ui_open_library(LIB_VIEW_ARTIST_ALBUMS, artist, "Pink Floyd", LIB_ID_NONE);
+    sim_step(20);
+    rotate(3);          // All tracks, Shuffle, first album, second album
+    key(UI_IN_SELECT);
+    ui_screen_t *top = ui_top();
+    const ui_lib_arg_t *a = top->st;
+    CHECK_EQ_INT(a->view, LIB_VIEW_ALBUM_TRACKS);
+    char album[TAG_TEXT_MAX], first_track[TAG_TEXT_MAX];
+    core_strlcpy(album, a->title, sizeof album);
+    lib_item_t it;
+    CHECK(library_view_item(lib, LIB_VIEW_ALBUM_TRACKS, a->parent, 0, &it) == CORE_OK);
+    core_strlcpy(first_track, it.title, sizeof first_track);
+    // A scan finishes and renumbers artists and albums (as the real index does).
+    fake_library_renumber(5);
+    core_event_post_simple(EV_SCAN_DONE, (int32_t)library_track_count(lib), 0);
+    sim_step(50);
+    CHECK_STR(sim_top_screen(), "library");
+    a = ui_top()->st;
+    CHECK_EQ_INT(a->view, LIB_VIEW_ALBUM_TRACKS);
+    CHECK_STR(a->title, album);
+    CHECK(library_view_item(lib, LIB_VIEW_ALBUM_TRACKS, a->parent, 0, &it) == CORE_OK);
+    CHECK_STR(it.title, first_track);  // the same album, not the one that now has the old id
+    // The covered artist screen was not built during the event; it is right when shown.
+    key(UI_IN_BACK);
+    a = ui_top()->st;
+    CHECK_EQ_INT(a->view, LIB_VIEW_ARTIST_ALBUMS);
+    CHECK(library_view_item(lib, LIB_VIEW_ARTIST_ALBUMS, a->parent, 0, &it) == CORE_OK);
+    CHECK_STR(it.subtitle, "Pink Floyd");
+    CHECK(find_label(album) != NULL);  // still on the album that was opened
+    // And the artists list below it.
+    key(UI_IN_BACK);
+    a = ui_top()->st;
+    CHECK_EQ_INT(a->view, LIB_VIEW_ARTISTS);
+    fake_library_renumber(0);
+    core_event_post_simple(EV_SCAN_DONE, (int32_t)library_track_count(lib), 0);
+    sim_step(50);
+    home();
 }
 
 TEST(context_go_to_artist) {
@@ -292,6 +407,264 @@ TEST(screen_timeout_and_hold) {
     s->hold_allows_volume = false;
 }
 
+TEST(hold_keys_are_not_activity) {
+    home();
+    settings_t *s = fake_model()->settings();
+    s->screen_timeout_s = 10;
+    s->hold_allows_volume = false;
+    key(UI_IN_WAKE);
+    key(UI_IN_HOLD_ON);
+    // Keys pressed while locked (a bag, a pocket) neither act nor keep the screen on.
+    for (int i = 0; i < 4; i++) {
+        ui_input_t in = {UI_IN_SELECT, 0};
+        CHECK(!ui_input(&in));
+        sim_step(3000);
+    }
+    CHECK(!ui_screen_is_on());
+    // On a dark screen a locked key shows the lock briefly instead of doing nothing visible.
+    player_state_t before = status().state;
+    ui_input_t play = {UI_IN_PLAY, 0};
+    CHECK(!ui_input(&play));
+    sim_step(20);
+    CHECK(ui_screen_is_on());
+    CHECK(overlay_hold_visible());
+    CHECK_EQ_INT(status().state, before);
+    sim_step(1600);
+    CHECK(!ui_screen_is_on());
+    // Not again right away: a key held down by fabric must not keep lighting the screen.
+    CHECK(!ui_input(&play));
+    sim_step(20);
+    CHECK(!ui_screen_is_on());
+    key(UI_IN_HOLD_OFF);
+    s->screen_timeout_s = 0;
+    key(UI_IN_WAKE);
+    CHECK(ui_screen_is_on());
+}
+
+TEST(boot_waits_for_the_card) {
+    home();
+    // The card is mounted after the UI starts: no "no card" before the first report.
+    fake_card_present(false);
+    ui_debug_open("boot");
+    sim_step(2000);
+    CHECK(ui_system_visible(UI_SYS_SPLASH));
+    CHECK(!ui_system_visible(UI_SYS_NO_CARD));
+    core_event_post_simple(EV_STORAGE, 0, 0);  // first mount attempt: no card
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_SPLASH));
+    CHECK(ui_system_visible(UI_SYS_NO_CARD));
+    fake_set_card(true);
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_NO_CARD));
+    // A card that mounts late: the splash goes straight to the home screen.
+    fake_card_present(false);
+    ui_debug_open("boot");
+    sim_step(1500);
+    CHECK(ui_system_visible(UI_SYS_SPLASH));
+    fake_set_card(true);
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_SPLASH));
+    CHECK(!ui_system_visible(UI_SYS_NO_CARD));
+    CHECK_STR(sim_top_screen(), "menu");
+    // No report at all: after the wait the storage state decides.
+    fake_card_present(false);
+    ui_debug_open("boot");
+    sim_step(11000);
+    CHECK(!ui_system_visible(UI_SYS_SPLASH));
+    CHECK(ui_system_visible(UI_SYS_NO_CARD));
+    fake_set_card(true);
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_NO_CARD));
+    home();
+}
+
+TEST(system_screens_fit_a_full_stack) {
+    home();
+    for (int i = 0; i < UI_STACK_MAX; i++) ui_push(&scr_menu_ops, &ui_page_settings);
+    sim_step(20);
+    CHECK_EQ_INT(sim_stack_depth(), UI_STACK_MAX - UI_STACK_RESERVE);  // ordinary screens stop early
+    fake_set_card(false);
+    sim_step(50);
+    CHECK(ui_system_visible(UI_SYS_NO_CARD));
+    CHECK_STR(sim_top_screen(), "system");
+    key(UI_IN_PLAY_LONG);  // the power menu still opens over it
+    CHECK_STR(sim_top_screen(), "sheet");
+    key(UI_IN_BACK);
+    // Even a completely full stack makes room for one more system screen.
+    ui_system_show(UI_SYS_USB);
+    ui_system_show(UI_SYS_EFUSE);
+    ui_system_show(UI_SYS_LOW_BATTERY);
+    CHECK_EQ_INT(sim_stack_depth(), UI_STACK_MAX);
+    ui_system_show(UI_SYS_CARD_ERROR);
+    CHECK(ui_system_visible(UI_SYS_CARD_ERROR));
+    CHECK_EQ_INT(sim_stack_depth(), UI_STACK_MAX);
+    ui_system_hide(UI_SYS_USB);
+    ui_system_hide(UI_SYS_EFUSE);
+    ui_system_hide(UI_SYS_LOW_BATTERY);
+    ui_system_hide(UI_SYS_CARD_ERROR);
+    fake_set_card(true);
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_NO_CARD));
+    home();
+}
+
+TEST(headphones_toast_only_after_a_pause) {
+    home();
+    ui_debug_open("now_playing");
+    if (status().state != PLAYER_PLAYING) key(UI_IN_PLAY);
+    sim_step(300);
+    core_event_post_simple(EV_HEADPHONES, 0, 0);
+    sim_step(20);
+    const char *t = overlay_toast_text();
+    CHECK(t != NULL && strstr(t, "Наушники") != NULL);
+    sim_step(5000);
+    CHECK(overlay_toast_text() == NULL);
+    key(UI_IN_PLAY);  // paused: unplugging pauses nothing
+    sim_step(300);
+    core_event_post_simple(EV_HEADPHONES, 0, 0);
+    sim_step(20);
+    CHECK(overlay_toast_text() == NULL);
+    key(UI_IN_PLAY);
+    // Bluetooth playback does not stop when the wired jack comes out.
+    fake_set_mode(OUTPUT_MODE_BLUETOOTH);
+    sim_step(300);
+    core_event_post_simple(EV_HEADPHONES, 0, 0);
+    sim_step(20);
+    CHECK(overlay_toast_text() == NULL);
+    fake_set_mode(OUTPUT_MODE_WIRED);
+    sim_step(50);
+}
+
+TEST(cue_sheet_marks_the_playing_track) {
+    home();
+    ui_push(&scr_playlist_ops, "/sdcard/Music/Miles Davis/1959 - Kind of Blue/Kind of Blue.cue");
+    sim_step(20);
+    CHECK_STR(sim_top_screen(), "playlist");
+    rotate(4);          // Play all, Shuffle, So What, Freddie Freeloader, Blue in Green
+    key(UI_IN_SELECT);
+    CHECK_STR(sim_top_screen(), "now_playing");
+    CHECK_EQ_INT(status().queue_index, 2);
+    key(UI_IN_BACK);
+    CHECK_STR(sim_top_screen(), "playlist");
+    sim_step(300);
+    // One entry of the image file plays, not all five.
+    CHECK_EQ_INT(count_labels(ui_top()->root, ICON_VOL_UP, NULL), 1);
+    home();
+}
+
+TEST(card_page_shows_scan_progress) {
+    home();
+    ui_debug_open("card");
+    fake_model()->library_rescan(false);  // progress events for 4 s
+    sim_step(1200);
+    const char *t = find_label("Медиатека: ");
+    CHECK(t != NULL);
+    char first[96] = "";
+    if (t) core_strlcpy(first, t, sizeof first);
+    sim_step(1500);
+    t = find_label("Медиатека: ");
+    CHECK(t != NULL && strcmp(t, first) != 0);
+    sim_step(3000);  // scan done
+    CHECK(find_label("Медиатека: ") == NULL);
+    home();
+}
+
+TEST(cover_waits_for_a_lit_screen) {
+    home();
+    settings_t *s = fake_model()->settings();
+    ui_debug_open("now_playing");
+    sim_step(300);
+    s->screen_timeout_s = 1;
+    sim_step(1500);
+    CHECK(!ui_screen_is_on());
+    uint32_t loads = fake_cover_loads();
+    // Track changes in a pocket: nothing is decoded for a dark screen.
+    key(UI_IN_NEXT);
+    key(UI_IN_NEXT);
+    key(UI_IN_PREV);
+    sim_step(500);
+    CHECK_EQ_INT(fake_cover_loads(), loads);
+    // Another album with a cover, still in the dark.
+    uint32_t album = UINT32_MAX;
+    for (uint32_t i = 0; i < fake_album_count() && album == UINT32_MAX; i++)
+        if (fake_album(i)->has_cover && strcmp(fake_album(i)->title, status().album) != 0) album = i;
+    CHECK(album != UINT32_MAX);
+    lib_id_t ids[2] = {fake_album(album)->first_track, fake_album(album)->first_track + 1};
+    player_cmd_play_tracks(fake_player_instance(), ids, 2, 0, false);
+    sim_step(500);
+    CHECK_EQ_INT(fake_cover_loads(), loads);
+    // Waking decodes it once; the next track of the same album reuses it.
+    s->screen_timeout_s = 0;
+    key(UI_IN_WAKE);
+    sim_step(600);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 1);
+    key(UI_IN_NEXT);
+    sim_step(600);
+    CHECK_EQ_INT(fake_cover_loads(), loads + 1);
+    home();
+}
+
+TEST(folder_plays_from_selected_file) {
+    home();
+    ui_debug_open("folders");
+    ui_push(&scr_folders_ops, "/sdcard/Music/Pink Floyd/1973 - The Dark Side of the Moon");
+    sim_step(20);
+    rotate(3);          // "Play folder", then files 1, 2, 3
+    key(UI_IN_SELECT);
+    CHECK_STR(sim_top_screen(), "now_playing");
+    player_status_t st = status();
+    CHECK_EQ_INT(st.queue_length, 10);
+    CHECK_EQ_INT(st.queue_index, 2);
+    CHECK_STR(st.title, "On the Run");
+    home();
+}
+
+TEST(queue_windows) {
+    CHECK_EQ_INT(ui_window_start(100, 50, 200), 0);  // fits: everything
+    CHECK_EQ_INT(ui_window_start(25000, 3000, 20000), 0);
+    CHECK_EQ_INT(ui_window_start(25000, 12000, 20000), 2000);
+    CHECK_EQ_INT(ui_window_start(25000, 21000, 20000), 5000);  // the end of the list
+    CHECK_EQ_INT(ui_window_start(25000, 99999, 20000), 5000);
+    for (uint32_t c = 0; c < 25000; c += 997) {
+        uint32_t f = ui_window_start(25000, c, 20000);
+        CHECK(c >= f && c < f + 20000);  // the chosen entry is always queued
+    }
+    // Shuffle over a list longer than the queue samples all of it.
+    static lib_id_t ids[1000];
+    for (uint32_t i = 0; i < 1000; i++) ids[i] = i;
+    ui_sample_ids(ids, 1000, 100, 42);
+    static bool seen[1000];
+    memset(seen, 0, sizeof seen);
+    bool tail = false, dup = false;
+    for (uint32_t i = 0; i < 100; i++) {
+        dup |= seen[ids[i]];
+        seen[ids[i]] = true;
+        tail |= ids[i] >= 900;
+    }
+    CHECK(!dup);
+    CHECK(tail);
+}
+
+TEST(low_battery_ends_on_usb_power) {
+    home();
+    fake_set_battery(2, false);
+    sim_step(50);
+    CHECK(ui_system_visible(UI_SYS_LOW_BATTERY));
+    // USB power from a weak port: the gauge does not report "charging" (yet).
+    fake_set_usb_power(true);
+    sim_step(5100);  // next battery poll
+    CHECK(!ui_system_visible(UI_SYS_LOW_BATTERY));
+    fake_set_usb_power(false);
+    fake_set_battery(2, false);
+    sim_step(50);
+    CHECK(ui_system_visible(UI_SYS_LOW_BATTERY));
+    fake_set_battery(6, false);  // recovered above the threshold
+    sim_step(50);
+    CHECK(!ui_system_visible(UI_SYS_LOW_BATTERY));
+    fake_set_battery(76, false);
+    sim_step(50);
+}
+
 TEST(card_and_usb_events) {
     home();
     fake_set_card(false);
@@ -393,7 +766,7 @@ TEST(random_input_fuzz) {
         if (strcmp(top, "dialog") == 0 && in.type == UI_IN_SELECT) in.type = UI_IN_BACK;
         ui_input(&in);
         sim_step(rand() % 3 == 0 ? 120 : 20);
-        CHECK(sim_stack_depth() >= 1 && sim_stack_depth() <= 16);
+        CHECK(sim_stack_depth() >= 1 && sim_stack_depth() <= UI_STACK_MAX);
         if (i % 500 == 499) {
             // Keep the scenario within the library: back to home now and then.
             ui_debug_open("home");
@@ -422,10 +795,22 @@ TEST_MAIN({
     RUN(quick_menu_toggles_shuffle);
     RUN(add_to_favourites);
     RUN(audiobook_continue);
+    RUN(audiobook_bookmark_survives_other_music);
+    RUN(library_screens_follow_a_rescan);
     RUN(context_go_to_artist);
     RUN(queue_remove_and_save);
     RUN(settings_reach_the_model);
     RUN(screen_timeout_and_hold);
+    RUN(hold_keys_are_not_activity);
+    RUN(boot_waits_for_the_card);
+    RUN(system_screens_fit_a_full_stack);
+    RUN(headphones_toast_only_after_a_pause);
+    RUN(cue_sheet_marks_the_playing_track);
+    RUN(card_page_shows_scan_progress);
+    RUN(cover_waits_for_a_lit_screen);
+    RUN(folder_plays_from_selected_file);
+    RUN(queue_windows);
+    RUN(low_battery_ends_on_usb_power);
     RUN(card_and_usb_events);
     RUN(bluetooth_connect);
     RUN(letter_jump);
