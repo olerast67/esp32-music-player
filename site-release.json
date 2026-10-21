@@ -1,0 +1,62 @@
+{
+  "$schema": "file:///D:/olerast_com/docs/site-release.schema.json",
+  "schemaVersion": 1,
+  "id": "music-player",
+  "kind": "testproject",
+  "name": { "ru": "Музыкальный плеер", "en": "ESP32 music player" },
+  "status": "code",
+  "updated": "2026-10-06",
+  "version": "0.1.0",
+  "build": "06.10.2026 · f6a04a0",
+  "summary": {
+    "ru": "Открытый музыкальный плеер на ESP32: FLAC и MP3 без пауз между треками, эквалайзер с профилями AutoEQ, Bluetooth SBC-XQ 452 кбит/с. Сейчас открыты две библиотеки из него, код плеера откроется после проверки на железе.",
+    "en": "Open-source music player on ESP32: gapless FLAC and MP3, AutoEQ equalizer, Bluetooth SBC-XQ at 452 kbps. Two of its libraries are public now; the player code opens after hardware testing."
+  },
+  "note": {
+    "ru": "Плеер на железе ещё не собран, библиотеки проверены тестами на ПК и сборкой примеров",
+    "en": "The player is not built in hardware yet; the libraries pass host tests and the examples build"
+  },
+  "platform": { "ru": "ESP32 с PSRAM: ESP-IDF 5.3–6.1, Arduino core 3.x", "en": "ESP32 with PSRAM: ESP-IDF 5.3–6.1, Arduino core 3.x" },
+  "whatsNew": {
+    "ru": [
+      "Вышли библиотеки esp32-audio-player 0.1.0 и esp32-a2dp-xq 0.1.0 под лицензией Apache-2.0.",
+      "esp32-audio-player: FLAC, MP3, Ogg Vorbis, WAV, AIFF, DSF и DFF через DoP, переходы между треками без паузы с точностью до сэмпла, CUE, ReplayGain.",
+      "Обработка звука: параметрический эквалайзер на 10 полос с импортом и экспортом AutoEQ, кроссфид, лимитер, дизеринг TPDF.",
+      "Теги ID3, APE, Vorbis и MP4 с определением кодировки CP1251, плейлисты M3U, индекс медиатеки на карте.",
+      "esp32-a2dp-xq: передача в Bluetooth-наушники в SBC-XQ (Dual Channel, bitpool 38, 452 кбит/с) с откатом на обычный SBC 328 кбит/с, кнопки и громкость наушников по AVRCP.",
+      "Примеры собираются в ESP-IDF 5.3, 5.5, 6.0, 6.1 и в Arduino core 3.1.3 и новее. SBC-XQ работает с ESP-IDF 6.0 и новее."
+    ],
+    "en": [
+      "Released esp32-audio-player 0.1.0 and esp32-a2dp-xq 0.1.0 under Apache-2.0.",
+      "esp32-audio-player: FLAC, MP3, Ogg Vorbis, WAV, AIFF, DSF and DFF as DoP, sample-exact gapless, CUE, ReplayGain.",
+      "DSP: 10-band parametric EQ with AutoEQ import and export, crossfeed, limiter, TPDF dither.",
+      "ID3, APE, Vorbis and MP4 tags with CP1251 detection, M3U playlists, library index on the SD card.",
+      "esp32-a2dp-xq: SBC-XQ to Bluetooth headphones (Dual Channel, bitpool 38, 452 kbps) with fallback to standard SBC at 328 kbps, AVRCP buttons and volume.",
+      "Examples build with ESP-IDF 5.3, 5.5, 6.0, 6.1 and Arduino core 3.1.3 and newer. SBC-XQ needs ESP-IDF 6.0 or newer."
+    ]
+  },
+  "checks": {
+    "ru": [
+      "Пример с microSD на ЦАП PCM5102A: FLAC и MP3 играют без щелчков и заиканий.",
+      "Альбом без пауз: между треками концертного альбома нет тишины и щелчка.",
+      "Пример Bluetooth: подключаются ли ваши наушники и какие кодек и битрейт пишет лог (SBC-XQ 452 или SBC 328).",
+      "Импорт профиля AutoEQ для ваших наушников.",
+      "Русские теги в старых MP3 в кодировке CP1251 читаются без кракозябр."
+    ],
+    "en": [
+      "microSD to PCM5102A example: FLAC and MP3 play without clicks or dropouts.",
+      "Gapless album: no silence or click between tracks of a live album.",
+      "Bluetooth example: do your headphones connect, and which codec and bitrate does the log show (SBC-XQ 452 or SBC 328)?",
+      "Import an AutoEQ profile for your headphones.",
+      "Cyrillic tags in old CP1251 MP3 files display correctly."
+    ]
+  },
+  "media": { "icon": "site/icon-512.png" },
+  "links": [
+    { "type": "github", "url": "https://github.com/olerast67/esp32-audio-player", "main": true, "label": { "ru": "Код движка плеера", "en": "Player engine code" } },
+    { "type": "docs", "url": "https://olerast67.github.io/esp32-audio-player/", "label": { "ru": "Документация движка", "en": "Engine docs" } },
+    { "type": "releases", "url": "https://github.com/olerast67/esp32-audio-player/releases/latest", "label": { "ru": "Релизы движка", "en": "Engine releases" } },
+    { "type": "github", "url": "https://github.com/olerast67/esp32-a2dp-xq", "label": { "ru": "Код Bluetooth SBC-XQ", "en": "Bluetooth SBC-XQ code" } },
+    { "type": "docs", "url": "https://olerast67.github.io/esp32-a2dp-xq/", "label": { "ru": "Документация Bluetooth SBC-XQ", "en": "Bluetooth SBC-XQ docs" } }
+  ]
+}
